@@ -77,6 +77,7 @@ export interface FilterParams {
 
 export interface IndexResult {
   name: string;
+  path: string;
   entries: number;
   ms: number;
   status: string;
@@ -105,43 +106,62 @@ export class Store {
     this.db.close();
   }
 
-  // ---- files ----
-
-  private harFilesOnDisk(): string[] {
-    if (!fs.existsSync(this.config.harDir)) return [];
-    return fs
-      .readdirSync(this.config.harDir)
-      .filter((f) => f.toLowerCase().endsWith(".har"))
-      .map((f) => path.join(this.config.harDir, f));
-  }
-
-  scanFiles(): HarFileRow[] {
-    const upsert = this.db.query(
-      `INSERT INTO files (path, name, size, mtime, status)
-       VALUES (?, ?, ?, ?, 'pending')
-       ON CONFLICT(path) DO UPDATE SET
-         name=excluded.name, size=excluded.size, mtime=excluded.mtime`
-    );
-    for (const p of this.harFilesOnDisk()) {
-      const st = fs.statSync(p);
-      upsert.run(p, path.basename(p), st.size, Math.floor(st.mtimeMs));
-    }
-    return this.listFiles();
-  }
+  // ---- registration / resolution ----
 
   listFiles(): HarFileRow[] {
     return this.db.query(`SELECT * FROM files ORDER BY name`).all() as HarFileRow[];
   }
 
-  private getFileByName(name: string): HarFileRow | undefined {
+  private findRegistered(nameOrPath: string): HarFileRow | undefined {
     return (
-      (this.db.query(`SELECT * FROM files WHERE name = ?`).get(name) as
+      (this.db.query(`SELECT * FROM files WHERE path = ?`).get(nameOrPath) as
         | HarFileRow
         | undefined) ??
-      (this.db.query(`SELECT * FROM files WHERE path = ?`).get(name) as
+      (this.db.query(`SELECT * FROM files WHERE name = ?`).get(nameOrPath) as
         | HarFileRow
         | undefined)
     );
+  }
+
+  private registerFile(absPath: string): void {
+    const st = fs.statSync(absPath);
+    this.db
+      .query(
+        `INSERT INTO files (path, name, size, mtime, status)
+         VALUES (?, ?, ?, ?, 'pending')
+         ON CONFLICT(path) DO UPDATE SET
+           name=excluded.name, size=excluded.size, mtime=excluded.mtime`
+      )
+      .run(absPath, path.basename(absPath), st.size, Math.floor(st.mtimeMs));
+  }
+
+  // Scan a directory and register every *.har in it (does not index yet).
+  scanFiles(dir: string): HarFileRow[] {
+    const abs = path.resolve(dir);
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) {
+      throw new Error(`Not a directory: ${dir}`);
+    }
+    for (const f of fs.readdirSync(abs)) {
+      if (f.toLowerCase().endsWith(".har")) this.registerFile(path.join(abs, f));
+    }
+    return this.listFiles();
+  }
+
+  // Map a user reference (arbitrary .har path, or a registered name/path) to a files row.
+  // Registers a real path on the fly. Throws when it cannot be resolved.
+  private resolveRow(nameOrPath: string): HarFileRow {
+    if (fs.existsSync(nameOrPath) && fs.statSync(nameOrPath).isFile()) {
+      const abs = path.resolve(nameOrPath);
+      this.registerFile(abs);
+      return this.db.query(`SELECT * FROM files WHERE path = ?`).get(abs) as HarFileRow;
+    }
+    const row = this.findRegistered(nameOrPath);
+    if (!row) {
+      throw new Error(
+        `HAR not found or not indexed: ${nameOrPath}. Use har_index with a file or directory to add it.`
+      );
+    }
+    return row;
   }
 
   private needsIndex(f: HarFileRow): boolean {
@@ -154,35 +174,98 @@ export class Store {
     }
   }
 
-  async ensureFileIndexed(name: string, force = false): Promise<IndexResult> {
-    this.scanFiles();
-    const f = this.getFileByName(name);
-    if (!f) throw new Error(`HAR file not found: ${name}`);
-    if (force || this.needsIndex(f)) return await this.indexFile(f);
-    return { name: f.name, entries: f.entry_count, ms: 0, status: f.status };
+  // Ensure a referenced file is indexed; returns the fresh row.
+  private async ensureRow(nameOrPath: string, force = false): Promise<HarFileRow> {
+    let row = this.resolveRow(nameOrPath);
+    if (force || this.needsIndex(row)) {
+      await this.indexFile(row);
+      row = this.db.query(`SELECT * FROM files WHERE id = ?`).get(row.id) as HarFileRow;
+    }
+    return row;
   }
 
+  // Public: index one referenced file, returning an IndexResult (for har_index output).
+  async ensureFileIndexed(nameOrPath: string, force = false): Promise<IndexResult> {
+    const row = this.resolveRow(nameOrPath);
+    if (force || this.needsIndex(row)) return await this.indexFile(row);
+    return {
+      name: row.name,
+      path: row.path,
+      entries: row.entry_count,
+      ms: 0,
+      status: row.status,
+    };
+  }
+
+  // Index every registered file (skips ones missing on disk; pruneMissing() removes those).
   async ensureAllIndexed(force = false): Promise<IndexResult[]> {
-    this.scanFiles();
     const out: IndexResult[] = [];
     for (const f of this.listFiles()) {
+      if (!fs.existsSync(f.path)) continue;
       if (force || this.needsIndex(f)) out.push(await this.indexFile(f));
-      else out.push({ name: f.name, entries: f.entry_count, ms: 0, status: f.status });
+      else
+        out.push({
+          name: f.name,
+          path: f.path,
+          entries: f.entry_count,
+          ms: 0,
+          status: f.status,
+        });
     }
     return out;
   }
 
-  private async indexFile(f: HarFileRow): Promise<IndexResult> {
-    const start = Date.now();
-    this.db.exec(`UPDATE files SET status='indexing' WHERE id=${f.id}`);
+  // ---- cleanup ----
+
+  private deleteFileRows(fileId: number): void {
     if (this.fts) {
       this.db
         .query(
           `DELETE FROM entries_fts WHERE rowid IN (SELECT rowid FROM entries WHERE file_id=?)`
         )
-        .run(f.id);
+        .run(fileId);
     }
-    this.db.query(`DELETE FROM entries WHERE file_id=?`).run(f.id);
+    this.db.query(`DELETE FROM entries WHERE file_id=?`).run(fileId); // cascades bodies
+    this.db.query(`DELETE FROM files WHERE id=?`).run(fileId);
+  }
+
+  vacuum(): void {
+    this.db.exec("VACUUM");
+  }
+
+  // Remove indices whose HAR file no longer exists on disk. Returns the number removed.
+  pruneMissing(): number {
+    let removed = 0;
+    for (const f of this.listFiles()) {
+      if (!fs.existsSync(f.path)) {
+        this.deleteFileRows(f.id);
+        removed++;
+      }
+    }
+    if (removed > 0) this.vacuum();
+    return removed;
+  }
+
+  // Drop a specific file's index (by path or registered name) and reclaim space.
+  forgetFile(nameOrPath: string): { name: string; path: string } {
+    let row = this.findRegistered(nameOrPath);
+    if (!row && fs.existsSync(nameOrPath)) {
+      row = this.db
+        .query(`SELECT * FROM files WHERE path = ?`)
+        .get(path.resolve(nameOrPath)) as HarFileRow | undefined;
+    }
+    if (!row) throw new Error(`Not indexed: ${nameOrPath}`);
+    this.deleteFileRows(row.id);
+    this.vacuum();
+    return { name: row.name, path: row.path };
+  }
+
+  // ---- indexing ----
+
+  private async indexFile(f: HarFileRow): Promise<IndexResult> {
+    const start = Date.now();
+    this.db.exec(`UPDATE files SET status='indexing' WHERE id=${f.id}`);
+    this.deleteFileRowsKeepFile(f.id);
 
     const insertEntry = this.db.query(
       `INSERT INTO entries
@@ -266,22 +349,39 @@ export class Store {
       )
       .run(count, Date.now(), st.size, Math.floor(st.mtimeMs), f.id);
 
-    return { name: f.name, entries: count, ms: Date.now() - start, status: "ready" };
+    return {
+      name: f.name,
+      path: f.path,
+      entries: count,
+      ms: Date.now() - start,
+      status: "ready",
+    };
+  }
+
+  // Clear a file's entries/bodies/fts but keep the files row (used before re-indexing).
+  private deleteFileRowsKeepFile(fileId: number): void {
+    if (this.fts) {
+      this.db
+        .query(
+          `DELETE FROM entries_fts WHERE rowid IN (SELECT rowid FROM entries WHERE file_id=?)`
+        )
+        .run(fileId);
+    }
+    this.db.query(`DELETE FROM entries WHERE file_id=?`).run(fileId);
   }
 
   // ---- queries ----
 
   async filter(params: FilterParams): Promise<EntrySummary[]> {
-    if (params.file) await this.ensureFileIndexed(params.file);
+    let fileRow: HarFileRow | undefined;
+    if (params.file) fileRow = await this.ensureRow(params.file);
     else await this.ensureAllIndexed();
 
     const where: string[] = [];
     const args: any[] = [];
-    if (params.file) {
-      const f = this.getFileByName(params.file);
-      if (!f) return [];
+    if (fileRow) {
       where.push(`e.file_id = ?`);
-      args.push(f.id);
+      args.push(fileRow.id);
     }
     if (params.host) {
       where.push(`e.host LIKE ?`);
@@ -336,13 +436,9 @@ export class Store {
     rid: number,
     file?: string
   ): Promise<ResolvedEntry & { ambiguous?: string[] }> {
-    if (file) await this.ensureFileIndexed(file);
-    else await this.ensureAllIndexed();
-
     let rows: any[];
     if (file) {
-      const f = this.getFileByName(file);
-      if (!f) throw new Error(`HAR file not found: ${file}`);
+      const f = await this.ensureRow(file);
       rows = this.db
         .query(
           `SELECT e.rowid, e.file_id, f.name AS file_name, f.path AS file_path
@@ -351,6 +447,7 @@ export class Store {
         )
         .all(rid, f.id) as any[];
     } else {
+      await this.ensureAllIndexed();
       rows = this.db
         .query(
           `SELECT e.rowid, e.file_id, f.name AS file_name, f.path AS file_path
@@ -402,11 +499,9 @@ export class Store {
     file: string | undefined,
     limit: number
   ): Promise<EntrySummary[]> {
-    if (file) await this.ensureFileIndexed(file);
-    else await this.ensureAllIndexed();
-
     let fileId: number | undefined;
-    if (file) fileId = this.getFileByName(file)?.id;
+    if (file) fileId = (await this.ensureRow(file)).id;
+    else await this.ensureAllIndexed();
 
     const rowids = new Set<number>();
 

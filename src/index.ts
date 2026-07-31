@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import fs from "node:fs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
@@ -65,23 +66,30 @@ function parseHeaders(s: string | null): Array<{ name: string; value: string }> 
 }
 
 const server = new McpServer(
-  { name: "har-mcp", version: "0.1.0" },
+  { name: "har-mcp", version: "0.2.0" },
   {
     capabilities: { tools: {} },
     instructions:
-      "Analyze large HAR files with schema-less protobuf/gRPC decoding. " +
-      "Workflow: har_files / har_index to load, har_filter / har_search to find IDs, " +
-      "then har_get_by_id / har_decode_body / har_diff / har_generate_curl by ID.",
+      "Analyze HAR files with schema-less protobuf/gRPC decoding. Tools accept arbitrary .har paths. " +
+      "Workflow: har_index {target: file-or-dir} to load, har_filter / har_search to find IDs, " +
+      "then har_get_by_id / har_decode_body / har_diff / har_generate_curl by ID. " +
+      "har_forget drops a file's index; missing files are auto-pruned.",
   }
 );
 
 server.tool(
   "har_files",
-  "List HAR files in the configured directory with size, entry count and index status.",
-  { refresh: z.boolean().optional().describe("Re-scan the directory first.") },
-  async ({ refresh }) => {
+  "List indexed HAR files (the registry). Optionally scan a directory first to register its *.har. Auto-prunes indices whose file no longer exists.",
+  {
+    dir: z
+      .string()
+      .optional()
+      .describe("Directory to scan and register *.har from before listing."),
+  },
+  async ({ dir }) => {
     try {
-      if (refresh !== false) store.scanFiles();
+      if (dir) store.scanFiles(dir);
+      const pruned = store.pruneMissing();
       const files = store.listFiles().map((f) => ({
         name: f.name,
         path: f.path,
@@ -90,7 +98,12 @@ server.tool(
         status: f.status,
         indexedAt: f.indexed_at,
       }));
-      return json({ harDir: config.harDir, count: files.length, files });
+      return json({
+        dbPath: config.dbPath,
+        prunedMissing: pruned,
+        count: files.length,
+        files,
+      });
     } catch (e) {
       return errorJson(e);
     }
@@ -99,16 +112,27 @@ server.tool(
 
 server.tool(
   "har_index",
-  "Build or rebuild the SQLite index for one or all HAR files (streaming, handles 100MB+).",
+  "Build or rebuild the index. target may be a single .har file, a directory (indexes all *.har in it), or omitted (re-check all registered files). Streaming; handles 100MB+.",
   {
-    file: z.string().optional().describe("HAR file name or path; omit for all."),
+    target: z
+      .string()
+      .optional()
+      .describe("A .har file path or a directory; omit to re-check all registered files."),
     force: z.boolean().optional().describe("Force re-index even if up to date."),
   },
-  async ({ file, force }) => {
+  async ({ target, force }) => {
     try {
-      const results = file
-        ? [await store.ensureFileIndexed(file, force ?? false)]
-        : await store.ensureAllIndexed(force ?? false);
+      let results;
+      if (target) {
+        if (fs.existsSync(target) && fs.statSync(target).isDirectory()) {
+          store.scanFiles(target);
+          results = await store.ensureAllIndexed(force ?? false);
+        } else {
+          results = [await store.ensureFileIndexed(target, force ?? false)];
+        }
+      } else {
+        results = await store.ensureAllIndexed(force ?? false);
+      }
       return json({ indexed: results });
     } catch (e) {
       return errorJson(e);
@@ -117,8 +141,24 @@ server.tool(
 );
 
 server.tool(
+  "har_forget",
+  "Drop a file's index (by path or registered name) and reclaim disk space. The HAR file itself is never touched.",
+  {
+    file: z.string().describe("HAR path or registered name to forget."),
+  },
+  async ({ file }) => {
+    try {
+      const r = store.forgetFile(file);
+      return json({ forgotten: r });
+    } catch (e) {
+      return errorJson(e);
+    }
+  }
+);
+
+server.tool(
   "har_filter",
-  "Filter entries and return matching IDs (compact rows, no bodies). Fast even on huge HARs.",
+  "Filter entries and return matching IDs (compact rows, no bodies). Fast even on huge HARs. file accepts an arbitrary .har path (auto-indexed) or a registered name.",
   {
     file: z.string().optional(),
     host: z.string().optional(),
@@ -147,7 +187,10 @@ server.tool(
   "Fetch a full entry (headers + body) by its Reqable ID. Binary bodies are base64; large bodies are previewed unless full:true.",
   {
     id: z.number().describe("Reqable _id of the entry."),
-    file: z.string().optional().describe("Disambiguate when an id exists in multiple files."),
+    file: z
+      .string()
+      .optional()
+      .describe("HAR path or name to disambiguate when an id exists in multiple files."),
     part: z.enum(["all", "request", "response", "headers"]).optional(),
     full: z.boolean().optional().describe("Return full body without preview truncation."),
   },
@@ -160,6 +203,7 @@ server.tool(
         id: entry.rid,
         uid: entry.uid,
         file: f.name,
+        path: f.path,
         seq: entry.seq,
         method: entry.method,
         url: entry.url,
@@ -340,7 +384,7 @@ server.tool(
 
 server.tool(
   "har_search",
-  "Keyword search across url/host/headers (meta, FTS) and optionally decoded text bodies. Returns matching IDs.",
+  "Keyword search across url/host/headers (meta, FTS) and optionally decoded text bodies. Returns matching IDs. file accepts an arbitrary .har path or registered name.",
   {
     query: z.string(),
     scope: z.enum(["meta", "body", "all"]).optional(),
@@ -364,4 +408,4 @@ server.tool(
 
 const transport = new StdioServerTransport();
 await server.connect(transport);
-console.error(`har-mcp ready: harDir=${config.harDir} db=${config.dbPath}`);
+console.error(`har-mcp ready: db=${config.dbPath}`);

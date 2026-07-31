@@ -11,7 +11,7 @@ const transport = new StdioClientTransport({
   command: "bun",
   args: ["run", "src/index.ts"],
   cwd: import.meta.dir + "/..",
-  env: { ...process.env, HAR_DIR, HAR_DB_PATH: DB },
+  env: { ...process.env, HAR_DB_PATH: DB },
 });
 
 const client = new Client({ name: "mcp-smoke", version: "0.0.0" });
@@ -36,17 +36,20 @@ const tools = await client.listTools();
 const names = tools.tools.map((t) => t.name).sort();
 console.log("tools:", names.join(", "));
 check(
-  "8 tools registered",
-  names.length === 8 &&
-    ["har_files", "har_index", "har_filter", "har_get_by_id", "har_generate_curl", "har_decode_body", "har_diff", "har_search"].every((n) => names.includes(n)),
+  "9 tools registered",
+  names.length === 9 &&
+    ["har_files", "har_index", "har_forget", "har_filter", "har_get_by_id", "har_generate_curl", "har_decode_body", "har_diff", "har_search"].every((n) => names.includes(n)),
   `got ${names.length}`
 );
 
+const idx = await client.callTool({
+  name: "har_index",
+  arguments: { target: HAR_DIR, force: true },
+});
+check("har_index ok", textOf(idx).includes("indexed"));
+
 const files = await client.callTool({ name: "har_files", arguments: {} });
 check("har_files returns 7", textOf(files).includes('"count": 7'));
-
-const idx = await client.callTool({ name: "har_index", arguments: { force: true } });
-check("har_index ok", textOf(idx).includes("indexed"));
 
 const filt = await client.callTool({
   name: "har_filter",

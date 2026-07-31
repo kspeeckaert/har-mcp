@@ -9,7 +9,6 @@ import type { DecodedField } from "../src/types";
 
 const HAR_DIR =
   process.env.HAR_DIR || "/Users/yangyang/Workspace/receipt-android/devdata/har";
-process.env.HAR_DIR = HAR_DIR;
 process.env.HAR_DB_PATH = path.join(os.tmpdir(), `har-mcp-smoke-${Date.now()}.db`);
 
 const config = loadConfig([]);
@@ -34,7 +33,7 @@ console.log(`HAR_DIR = ${HAR_DIR}`);
 console.log(`DB      = ${config.dbPath}\n`);
 
 // 1. scan
-store.scanFiles();
+store.scanFiles(HAR_DIR);
 const files = store.listFiles();
 console.log(`[1] scan: ${files.length} files`);
 check("scan found 7 files", files.length === 7, `got ${files.length}`);
