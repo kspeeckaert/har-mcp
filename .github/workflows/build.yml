@@ -1,0 +1,55 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: bun install
+
+      - name: Typecheck
+        run: bun run typecheck
+
+      - name: Test (synthetic fixture)
+        run: bun run test:ci
+
+      - name: Compile to JS (bundle)
+        run: bun build src/index.ts --target bun --outdir dist --minify
+
+      - name: Upload compiled JS
+        uses: actions/upload-artifact@v4
+        with:
+          name: har-mcp-dist
+          path: dist/index.js
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download compiled JS
+        uses: actions/download-artifact@v4
+        with:
+          name: har-mcp-dist
+          path: dist
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/index.js

@@ -1,0 +1,18 @@
+// Sample opencode MCP registration for har-mcp.
+// Point HAR_DIR at the directory that holds your *.har files.
+{
+  "mcp": {
+    "har": {
+      "type": "local",
+      "command": ["bun", "run", "/absolute/path/to/har-mcp/src/index.ts"],
+      "environment": {
+        "HAR_DIR": "/absolute/path/to/har/dir"
+        // optional overrides:
+        // "HAR_DB_PATH": "/absolute/path/to/index.db",
+        // "HAR_PREVIEW_BYTES": "8192",
+        // "HAR_DECODE_MAX_DEPTH": "12"
+      },
+      "enabled": true
+    }
+  }
+}
