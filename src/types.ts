@@ -1,7 +1,7 @@
 export interface HarFileRow {
-  id: number;
   path: string;
   name: string;
+  dbPath: string;
   size: number | null;
   mtime: number | null;
   entry_count: number;
@@ -11,7 +11,6 @@ export interface HarFileRow {
 
 export interface EntryRow {
   rowid: number;
-  file_id: number;
   rid: number | null;
   uid: string | null;
   seq: number;

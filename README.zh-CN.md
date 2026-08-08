@@ -15,7 +15,8 @@
 - **绝不静默截断**：body 全量存储。大 body 默认返回带大小的预览，需要时 `full:true` 取全量，或用结构化解码。
 - **无 schema protobuf 解码**：不需要任何 `.proto` 即可解出字段号、wire 类型、嵌套消息、字符串、字节——直接看清混淆/私有协议。
 - **任意路径、无锁定**：每个工具都接受任意 `.har` 路径（或已索引名），无需配置固定工作目录。
-- **可扩展到 100MB+ HAR**：流式建索引 + SQLite 分表（瘦元数据表 vs 隔离的 body blob），列表/过滤秒回、内存恒定。
+- **伴生数据库（Sidecar DB）**：每个 `data.har` 对应生成同目录伴生数据库 `data.har.db`，数据完全隔离，方便开发者随时用 SQLite GUI 工具独立检查和维护。
+- **可扩展到 100MB+ HAR**：流式建索引 + SQLite 伴生分表（瘦元数据表 vs 隔离的 body blob），列表/过滤秒回、内存恒定。
 - **以 id 寻址、贴合 Reqable**：用 Reqable 自带的 `_id` / `_uid` 定位条目，对齐官方 Reqable MCP 的「filter → id → 按 id 操作」范式。
 
 ## 快速开始
@@ -100,16 +101,14 @@ har_decode_body { "id": 254, "target": "request" }
 
 ## 加载与清理
 
-- **加载**：`har_index { target }`，`target` 可以是单个 `.har` 文件或一个目录（索引其中所有 `*.har`）。`har_files { dir }` 可选地扫描目录登记文件，并始终列出当前注册表。
-- **索引即派生缓存**：HAR 文件是 source of truth。SQLite 索引随时可删除重建；清理绝不触碰你的 HAR 文件。
-- **自动清理**：`har_files` / `har_index` 会自动删除磁盘上已不存在的文件索引，随后 `VACUUM` 回收空间。
-- **手动删除**：`har_forget { file }` 按路径或名字删除某文件的索引并回收空间。
+- **伴生数据库**：打开或索引 `path/to/data.har` 时，系统在同目录生成并维护 `path/to/data.har.db` 伴生数据库。
+- **自动检测与复用**：已生成的 `.har.db` 会自动校验 HAR 文件的 `size` 与 `mtime`，未发生变更时秒级直读复用。
+- **手动清理**：`har_forget { file }` 直接删除对应的 `data.har.db` 文件（或开发者直接手动删除 `.har.db` 即可），HAR 抓包文件本身绝不受影响。
 
 ## 配置项
 
 | 变量 / 参数 | 说明 | 默认 |
 |---|---|---|
-| `HAR_DB_PATH` / `--db` | 索引数据库路径 | `<tmpdir>/har-mcp/index.db` |
 | `HAR_PREVIEW_BYTES` | body 预览阈值 | `8192` |
 | `HAR_DECODE_MAX_DEPTH` | protobuf 递归深度 | `12` |
 | `HAR_FILTER_LIMIT` | 默认返回条数 | `100` |
@@ -118,11 +117,11 @@ har_decode_body { "id": 254, "target": "request" }
 
 | 工具 | 说明 |
 |---|---|
-| `har_files` | 列出已索引文件（注册表）；可选先扫描某目录。自动清理已删除文件。 |
-| `har_index` | 建/重建索引。`target` = 单个 `.har`、一个目录，或省略以复检所有已登记文件。 |
-| `har_forget` | 按路径或名字删除某文件索引并回收空间。 |
-| `har_filter` | 过滤条目 → 返回带 ID 的紧凑行（无 body）；`file` 接受任意路径，大文件也秒回。 |
-| `har_get_by_id` | 按 Reqable ID 取完整条目（headers + body）；二进制转 base64；默认预览，`full:true` 取全量。 |
+| `har_files` | 扫描指定目录下的 `*.har` 文件及其伴生 `.har.db` 索引状态。 |
+| `har_index` | 为单个 `.har` 文件或目录下所有 `*.har` 生成/更新对应的伴生 `.har.db`。 |
+| `har_forget` | 删除指定 `.har` 的伴生 `.har.db` 数据库文件。 |
+| `har_filter` | 过滤指定 HAR 中的条目 → 返回带 ID 的紧凑行（无 body），大文件秒回。 |
+| `har_get_by_id` | 按 Reqable ID 取指定 HAR 中的完整条目（headers + body）；二进制转 base64。 |
 | `har_generate_curl` | 按 ID 生成 cURL 命令。 |
 | `har_decode_body` | 无 schema 解 protobuf（自动 base64/gzip/gRPC）；可用 `path` 聚焦子字段（如 `1.11`）。 |
 | `har_diff` | 两个解码后 body 的字段级 diff（适合"成功请求 vs 我的请求"对比）。 |

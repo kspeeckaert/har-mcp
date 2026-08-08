@@ -1,15 +1,13 @@
-import os from "node:os";
 import path from "node:path";
 import { loadConfig } from "../src/config";
 import { diffFields, renderDiff } from "../src/diff";
 import { classifyKind } from "../src/har";
-import { decodeBodyForDisplay, renderFields, selectPath } from "../src/protobuf";
+import { decodeBodyForDisplay, selectPath } from "../src/protobuf";
 import { Store } from "../src/store";
 import type { DecodedField } from "../src/types";
 
 const HAR_DIR =
   process.env.HAR_DIR || "/Users/yangyang/Workspace/receipt-android/devdata/har";
-process.env.HAR_DB_PATH = path.join(os.tmpdir(), `har-mcp-smoke-${Date.now()}.db`);
 
 const config = loadConfig([]);
 const store = new Store(config);
@@ -29,33 +27,33 @@ function snippet(s: string, n = 400): string {
   return s.length > n ? s.slice(0, n) + ` …(+${s.length - n})` : s;
 }
 
-console.log(`HAR_DIR = ${HAR_DIR}`);
-console.log(`DB      = ${config.dbPath}\n`);
+console.log(`HAR_DIR = ${HAR_DIR}\n`);
 
 // 1. scan
-store.scanFiles(HAR_DIR);
-const files = store.listFiles();
+const files = store.scanFiles(HAR_DIR);
 console.log(`[1] scan: ${files.length} files`);
 check("scan found 7 files", files.length === 7, `got ${files.length}`);
 
 // 2. index all
 console.log(`\n[2] index all`);
-const idx = await store.ensureAllIndexed(true);
+const idx = await store.ensureAllIndexed(HAR_DIR, true);
 const total = idx.reduce((s, r) => s + r.entries, 0);
-for (const r of idx) console.log(`    ${r.name}: ${r.entries} entries in ${r.ms}ms`);
+for (const r of idx) console.log(`    ${r.name}: ${r.entries} entries in ${r.ms}ms (db=${r.dbPath})`);
 check("indexed total == 415", total === 415, `total=${total}`);
 const big = idx.find((r) => r.name.includes("谷歌商店"));
 check("big file == 385", big?.entries === 385, `big=${big?.entries}`);
 
+const bigPath = big ? big.path : files[0].path;
+
 // 3. filter by host
-console.log(`\n[3] filter host=play-fe.googleapis.com`);
-const pf = await store.filter({ host: "play-fe.googleapis.com", limit: 10 });
+console.log(`\n[3] filter host=play-fe.googleapis.com in ${path.basename(bigPath)}`);
+const pf = await store.filter({ file: bigPath, host: "play-fe.googleapis.com", limit: 10 });
 console.log(`    ${pf.length} rows; first:`, pf[0]);
 check("filter play-fe > 0", pf.length > 0, `n=${pf.length}`);
 
 // 4. filter keyword acquire
 console.log(`\n[4] filter keyword=acquire`);
-const acq = await store.filter({ keyword: "acquire", limit: 30 });
+const acq = await store.filter({ file: bigPath, keyword: "acquire", limit: 30 });
 console.log(`    ${acq.length} rows`);
 for (const a of acq.slice(0, 6))
   console.log(`      id=${a.id} ${a.method} ${a.path} -> ${a.status} [${a.respKind}]`);
@@ -68,8 +66,8 @@ const target = protoish ?? acq[0];
 let decodedOk = false;
 let firstFields: DecodedField[] = [];
 if (target && target.id != null) {
-  const { entry } = await store.resolveEntry(target.id, target.file);
-  const body = store.getBody(entry.rowid);
+  const { entry } = await store.resolveEntry(target.id, bigPath);
+  const body = store.getBody(bigPath, entry.rowid);
   const buf = body.resp_body ?? new Uint8Array(0);
   const d = decodeBodyForDisplay(buf, entry.resp_kind ?? "protobuf", {
     maxDepth: config.decodeMaxDepth,
@@ -86,13 +84,13 @@ console.log(`\n[6] diff two acquire responses`);
 const withId = acq.filter((a) => a.id != null && (a.respKind === "protobuf" || a.respKind === "grpc"));
 if (withId.length >= 2) {
   const da = await (async () => {
-    const { entry } = await store.resolveEntry(withId[0].id!, withId[0].file);
-    const b = store.getBody(entry.rowid);
+    const { entry } = await store.resolveEntry(withId[0].id!, bigPath);
+    const b = store.getBody(bigPath, entry.rowid);
     return decodeBodyForDisplay(b.resp_body ?? new Uint8Array(0), entry.resp_kind ?? "protobuf", {}).fields ?? [];
   })();
   const db = await (async () => {
-    const { entry } = await store.resolveEntry(withId[1].id!, withId[1].file);
-    const b = store.getBody(entry.rowid);
+    const { entry } = await store.resolveEntry(withId[1].id!, bigPath);
+    const b = store.getBody(bigPath, entry.rowid);
     return decodeBodyForDisplay(b.resp_body ?? new Uint8Array(0), entry.resp_kind ?? "protobuf", {}).fields ?? [];
   })();
   const lines = diffFields(da, db);
@@ -105,7 +103,7 @@ if (withId.length >= 2) {
 
 // 7. search
 console.log(`\n[7] search 'acquire' (meta FTS)`);
-const s = await store.search("acquire", "meta", undefined, 10);
+const s = await store.search(bigPath, "acquire", "meta", 10);
 console.log(`    ${s.length} hits`);
 check("search meta > 0", s.length > 0, `n=${s.length}`);
 
@@ -114,8 +112,8 @@ console.log(`\n[8] Gaia ID hunt in acquire request bodies`);
 let gaiaFound = false;
 const postAcq = acq.filter((a) => a.method === "POST" && a.id != null);
 for (const a of postAcq.slice(0, 5)) {
-  const { entry } = await store.resolveEntry(a.id!, a.file);
-  const body = store.getBody(entry.rowid);
+  const { entry } = await store.resolveEntry(a.id!, bigPath);
+  const body = store.getBody(bigPath, entry.rowid);
   const buf = body.req_body ?? new Uint8Array(0);
   if (buf.length === 0) continue;
   const kind = classifyKind(entry.req_mime ?? undefined, buf);
@@ -126,7 +124,6 @@ for (const a of postAcq.slice(0, 5)) {
     gaiaFound = true;
     console.log(`    id=${a.id} kind=${kind} long-number candidate: ${m[0]}`);
     console.log("    request decode snippet:\n" + snippet(text, 500).replace(/^/gm, "      "));
-    // try a couple of plausible device_context paths
     if (d.fields) {
       for (const p of ["1.11", "2.1.11", "1.1.11"]) {
         const sel = selectPath(d.fields, p);

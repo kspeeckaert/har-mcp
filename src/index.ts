@@ -70,39 +70,35 @@ const server = new McpServer(
   {
     capabilities: { tools: {} },
     instructions:
-      "Analyze HAR files with schema-less protobuf/gRPC decoding. Tools accept arbitrary .har paths. " +
-      "Workflow: har_index {target: file-or-dir} to load, har_filter / har_search to find IDs, " +
+      "Analyze HAR files with schema-less protobuf/gRPC decoding. Each HAR file uses a sidecar database (<name>.har.db). " +
+      "Workflow: har_index {target: file-or-dir} to create/update the sidecar db, har_filter / har_search to find IDs, " +
       "then har_get_by_id / har_decode_body / har_diff / har_generate_curl by ID. " +
-      "har_forget drops a file's index; missing files are auto-pruned.",
+      "har_forget removes the sidecar .har.db file.",
   }
 );
 
 server.tool(
   "har_files",
-  "List indexed HAR files (the registry). Optionally scan a directory first to register its *.har. Auto-prunes indices whose file no longer exists.",
+  "List HAR files and their companion .har.db index status in a directory.",
   {
     dir: z
       .string()
-      .optional()
-      .describe("Directory to scan and register *.har from before listing."),
+      .describe("Directory to scan *.har files from (e.g. '.' or path)."),
   },
   async ({ dir }) => {
     try {
-      if (dir) store.scanFiles(dir);
-      const pruned = store.pruneMissing();
-      const files = store.listFiles().map((f) => ({
-        name: f.name,
-        path: f.path,
-        sizeBytes: f.size,
-        entryCount: f.entry_count,
-        status: f.status,
-        indexedAt: f.indexed_at,
-      }));
+      const files = store.scanFiles(dir);
       return json({
-        dbPath: config.dbPath,
-        prunedMissing: pruned,
         count: files.length,
-        files,
+        files: files.map((f) => ({
+          name: f.name,
+          path: f.path,
+          dbPath: f.dbPath,
+          sizeBytes: f.size,
+          entryCount: f.entry_count,
+          status: f.status,
+          indexedAt: f.indexed_at,
+        })),
       });
     } catch (e) {
       return errorJson(e);
@@ -112,26 +108,20 @@ server.tool(
 
 server.tool(
   "har_index",
-  "Build or rebuild the index. target may be a single .har file, a directory (indexes all *.har in it), or omitted (re-check all registered files). Streaming; handles 100MB+.",
+  "Build or rebuild the companion .har.db index for a single .har file or all *.har in a directory. Streaming; handles 100MB+.",
   {
     target: z
       .string()
-      .optional()
-      .describe("A .har file path or a directory; omit to re-check all registered files."),
+      .describe("A .har file path or a directory containing *.har files."),
     force: z.boolean().optional().describe("Force re-index even if up to date."),
   },
   async ({ target, force }) => {
     try {
       let results;
-      if (target) {
-        if (fs.existsSync(target) && fs.statSync(target).isDirectory()) {
-          store.scanFiles(target);
-          results = await store.ensureAllIndexed(force ?? false);
-        } else {
-          results = [await store.ensureFileIndexed(target, force ?? false)];
-        }
+      if (fs.existsSync(target) && fs.statSync(target).isDirectory()) {
+        results = await store.ensureAllIndexed(target, force ?? false);
       } else {
-        results = await store.ensureAllIndexed(force ?? false);
+        results = [await store.ensureFileIndexed(target, force ?? false)];
       }
       return json({ indexed: results });
     } catch (e) {
@@ -142,9 +132,9 @@ server.tool(
 
 server.tool(
   "har_forget",
-  "Drop a file's index (by path or registered name) and reclaim disk space. The HAR file itself is never touched.",
+  "Delete the companion .har.db file for a .har file. The HAR file itself is never touched.",
   {
-    file: z.string().describe("HAR path or registered name to forget."),
+    file: z.string().describe(".har file path to remove the database for."),
   },
   async ({ file }) => {
     try {
@@ -158,9 +148,9 @@ server.tool(
 
 server.tool(
   "har_filter",
-  "Filter entries and return matching IDs (compact rows, no bodies). Fast even on huge HARs. file accepts an arbitrary .har path (auto-indexed) or a registered name.",
+  "Filter entries in a HAR file and return matching IDs (compact rows, no bodies). Fast even on huge HARs.",
   {
-    file: z.string().optional(),
+    file: z.string().describe("The .har file path to query."),
     host: z.string().optional(),
     method: z.string().optional(),
     mime: z.string().optional(),
@@ -184,26 +174,24 @@ server.tool(
 
 server.tool(
   "har_get_by_id",
-  "Fetch a full entry (headers + body) by its Reqable ID. Binary bodies are base64; large bodies are previewed unless full:true.",
+  "Fetch a full entry (headers + body) from a HAR file by its Reqable ID. Binary bodies are base64; large bodies are previewed unless full:true.",
   {
+    file: z.string().describe("The .har file path."),
     id: z.number().describe("Reqable _id of the entry."),
-    file: z
-      .string()
-      .optional()
-      .describe("HAR path or name to disambiguate when an id exists in multiple files."),
     part: z.enum(["all", "request", "response", "headers"]).optional(),
     full: z.boolean().optional().describe("Return full body without preview truncation."),
   },
-  async ({ id, file, part, full }) => {
+  async ({ file, id, part, full }) => {
     try {
-      const { entry, file: f, ambiguous } = await store.resolveEntry(id, file);
-      const body = store.getBody(entry.rowid);
+      const { entry, file: f } = await store.resolveEntry(id, file);
+      const body = store.getBody(file, entry.rowid);
       const p = part ?? "all";
       const out: Record<string, unknown> = {
         id: entry.rid,
         uid: entry.uid,
         file: f.name,
         path: f.path,
+        dbPath: f.dbPath,
         seq: entry.seq,
         method: entry.method,
         url: entry.url,
@@ -213,9 +201,6 @@ server.tool(
         app: entry.app,
         respKind: entry.resp_kind,
       };
-      if (ambiguous) {
-        out._note = `id ${id} exists in multiple files: ${ambiguous.join(", ")}; used ${f.name}. Pass file: to disambiguate.`;
-      }
       if (p === "all" || p === "headers" || p === "request") {
         out.request = {
           headers: parseHeaders(body.req_headers),
@@ -245,15 +230,15 @@ server.tool(
 
 server.tool(
   "har_generate_curl",
-  "Generate a cURL command for an entry by its Reqable ID.",
+  "Generate a cURL command for an entry in a HAR file by its Reqable ID.",
   {
-    id: z.number(),
-    file: z.string().optional(),
+    file: z.string().describe("The .har file path."),
+    id: z.number().describe("Reqable _id of the entry."),
   },
-  async ({ id, file }) => {
+  async ({ file, id }) => {
     try {
-      const { entry, ambiguous } = await store.resolveEntry(id, file);
-      const body = store.getBody(entry.rowid);
+      const { entry } = await store.resolveEntry(id, file);
+      const body = store.getBody(file, entry.rowid);
       const curl = toCurl(
         entry.url ?? "",
         entry.method,
@@ -261,9 +246,7 @@ server.tool(
         body.req_body ?? new Uint8Array(0),
         (body.req_body_enc as "text" | "binary") ?? "text"
       );
-      const out: Record<string, unknown> = { id: entry.rid, curl };
-      if (ambiguous) out._note = `id present in: ${ambiguous.join(", ")}`;
-      return json(out);
+      return json({ id: entry.rid, file, curl });
     } catch (e) {
       return errorJson(e);
     }
@@ -274,17 +257,17 @@ server.tool(
   "har_decode_body",
   "Decode an entry body as schema-less protobuf (auto base64/gzip/gRPC). Returns a field tree (text + optional structured). Use path to focus a sub-field, e.g. '1.11'.",
   {
-    id: z.number(),
-    file: z.string().optional(),
+    file: z.string().describe("The .har file path."),
+    id: z.number().describe("Reqable _id of the entry."),
     target: z.enum(["request", "response"]).optional(),
     path: z.string().optional().describe("Dotted field-number path to focus, e.g. '1.11'."),
     maxDepth: z.number().optional(),
     full: z.boolean().optional().describe("Include the structured field tree in output."),
   },
-  async ({ id, file, target, path, maxDepth, full }) => {
+  async ({ file, id, target, path, maxDepth, full }) => {
     try {
       const { entry } = await store.resolveEntry(id, file);
-      const body = store.getBody(entry.rowid);
+      const body = store.getBody(file, entry.rowid);
       const isReq = target === "request";
       const buf = isReq ? body.req_body : body.resp_body;
       const mime = isReq ? entry.req_mime : entry.resp_mime;
@@ -298,6 +281,7 @@ server.tool(
 
       const out: Record<string, unknown> = {
         id: entry.rid,
+        file,
         target: isReq ? "request" : "response",
         kind: decoded.kind,
         sizeBytes: buf?.length ?? 0,
@@ -338,18 +322,18 @@ server.tool(
   "har_diff",
   "Field-level diff of two decoded protobuf bodies (by Reqable IDs). Useful for comparing a successful UI request vs a constructed one.",
   {
+    file: z.string().describe("The .har file path."),
     idA: z.number(),
     idB: z.number(),
-    file: z.string().optional(),
     target: z.enum(["request", "response"]).optional(),
     maxDepth: z.number().optional(),
   },
-  async ({ idA, idB, file, target, maxDepth }) => {
+  async ({ file, idA, idB, target, maxDepth }) => {
     try {
       const isReq = target === "request";
       const decode = async (id: number): Promise<DecodedField[]> => {
         const { entry } = await store.resolveEntry(id, file);
-        const body = store.getBody(entry.rowid);
+        const body = store.getBody(file, entry.rowid);
         const buf = isReq ? body.req_body : body.resp_body;
         const kind = isReq
           ? classifyKind(entry.req_mime ?? undefined, buf ?? new Uint8Array(0))
@@ -369,6 +353,7 @@ server.tool(
       const fb = await decode(idB);
       const lines = diffFields(fa, fb);
       return json({
+        file,
         idA,
         idB,
         target: isReq ? "request" : "response",
@@ -384,19 +369,19 @@ server.tool(
 
 server.tool(
   "har_search",
-  "Keyword search across url/host/headers (meta, FTS) and optionally decoded text bodies. Returns matching IDs. file accepts an arbitrary .har path or registered name.",
+  "Keyword search across url/host/headers (meta, FTS) and optionally decoded text bodies in a HAR file. Returns matching IDs.",
   {
+    file: z.string().describe("The .har file path to search."),
     query: z.string(),
     scope: z.enum(["meta", "body", "all"]).optional(),
-    file: z.string().optional(),
     limit: z.number().optional(),
   },
-  async ({ query, scope, file, limit }) => {
+  async ({ file, query, scope, limit }) => {
     try {
       const rows = await store.search(
+        file,
         query,
         scope ?? "meta",
-        file,
         limit ?? config.filterLimit
       );
       return json({ count: rows.length, entries: rows });
@@ -408,4 +393,4 @@ server.tool(
 
 const transport = new StdioServerTransport();
 await server.connect(transport);
-console.error(`har-mcp ready: db=${config.dbPath}`);
+console.error("har-mcp ready: per-har sidecar db architecture active");

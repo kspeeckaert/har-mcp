@@ -15,7 +15,8 @@ Capture tools (Reqable, Charles, mitmproxy, …) export HAR. For apps that speak
 - **No silent truncation.** Bodies are stored in full. Large bodies return a sized preview by default and the whole payload on demand (`full:true`) or via structured decoding.
 - **Schema-less protobuf decoding.** Bodies are decoded without any `.proto` — field numbers, wire types, nested messages, strings, bytes — so you can inspect obfuscated/proprietary protocols immediately.
 - **Any path, no lock-in.** Every tool accepts an arbitrary `.har` path (or a registered name). No fixed working directory to configure.
-- **Scales to 100 MB+ HAR.** Streaming index build + a split SQLite schema (slim metadata table vs. isolated body blobs) keep listing/filtering instant and memory flat.
+- **Sidecar Database (<name>.har.db).** Each `data.har` gets an isolated companion SQLite file `data.har.db` in the same directory, making it straightforward for developers to inspect, query, or delete per-file databases.
+- **Scales to 100 MB+ HAR.** Streaming index build + companion SQLite schema (slim metadata table vs. isolated body blobs) keep listing/filtering instant and memory flat.
 - **ID-addressed, Reqable-friendly.** Entries are addressed by Reqable's own `_id` / `_uid`, mirroring the official Reqable MCP's `filter → id → operate-by-id` pattern.
 
 ## Getting started
@@ -100,16 +101,14 @@ Most tools' `file` parameter also accepts an arbitrary `.har` path directly — 
 
 ## Loading & cleanup
 
-- **Load**: `har_index { target }` where `target` is a `.har` file or a directory (indexes every `*.har` in it). `har_files { dir }` optionally scans a directory to register its files and always lists the current registry.
-- **Index = derived cache**: HAR files are the source of truth. The SQLite index can be deleted and rebuilt at any time; cleanup never touches your HAR files.
-- **Auto-prune**: `har_files` / `har_index` automatically drop indices whose HAR file no longer exists on disk, then `VACUUM` to reclaim space.
-- **Manual drop**: `har_forget { file }` removes one file's index (by path or name) and reclaims space.
+- **Sidecar Database**: Opening or indexing `path/to/data.har` automatically creates and maintains `path/to/data.har.db` right next to the HAR file.
+- **Auto-check & reuse**: Companion `.har.db` files check `size` and `mtime` to reuse indexes without re-parsing when the file hasn't changed.
+- **Manual cleanup**: `har_forget { file }` deletes the companion `data.har.db` file (or delete it directly). The HAR file itself is never touched.
 
 ## Configuration
 
 | Variable / flag | Description | Default |
 |---|---|---|
-| `HAR_DB_PATH` / `--db` | Index database path | `<tmpdir>/har-mcp/index.db` |
 | `HAR_PREVIEW_BYTES` | Body preview size before truncation notice | `8192` |
 | `HAR_DECODE_MAX_DEPTH` | Protobuf recursion depth | `12` |
 | `HAR_FILTER_LIMIT` | Default result limit | `100` |
@@ -118,12 +117,12 @@ Most tools' `file` parameter also accepts an arbitrary `.har` path directly — 
 
 | Tool | Description |
 |---|---|
-| `har_files` | List indexed files (the registry); optionally scan a directory first. Auto-prunes missing files. |
-| `har_index` | Build / rebuild the index. `target` = a `.har` file, a directory, or omit to re-check all registered files. |
-| `har_forget` | Drop a file's index (by path or name) and reclaim space. |
-| `har_filter` | Filter entries → returns compact rows with IDs (no bodies). `file` accepts an arbitrary path. Fast on huge HARs. |
-| `har_get_by_id` | Fetch a full entry (headers + body) by Reqable ID. Binary → base64; preview unless `full:true`. |
-| `har_generate_curl` | Generate a cURL command from an entry ID. |
+| `har_files` | List `*.har` files and their companion `.har.db` index status in a directory. |
+| `har_index` | Build or update companion `.har.db` indexes for a file or a directory. |
+| `har_forget` | Delete the companion `.har.db` database for a HAR file. |
+| `har_filter` | Filter entries in a HAR file → return compact rows with IDs (no bodies). |
+| `har_get_by_id` | Fetch full entry (headers + body) by Reqable ID from a HAR file. |
+| `har_generate_curl` | Generate a cURL command for an entry by ID. |
 | `har_decode_body` | Decode a body as schema-less protobuf (auto base64/gzip/gRPC). Optional `path` to focus a sub-field (e.g. `1.11`). |
 | `har_diff` | Field-level diff of two decoded bodies (great for "working request vs. my request"). |
 | `har_search` | Keyword search over url/host/headers (FTS) and optionally text bodies. |

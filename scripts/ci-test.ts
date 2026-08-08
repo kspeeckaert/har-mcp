@@ -1,9 +1,8 @@
 // CI-safe test: runs against the bundled synthetic fixture (no external HAR, no secrets).
-// Exercises path-based indexing, cleanup (pruneMissing / forgetFile) and decoding.
+// Exercises companion .har.db indexing, query, decoding, and cleanup.
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import { loadConfig } from "../src/config";
+import { getHarDbPath, loadConfig } from "../src/config";
 import { toCurl } from "../src/har";
 import { decodeBodyForDisplay } from "../src/protobuf";
 import { Store } from "../src/store";
@@ -11,7 +10,7 @@ import type { DecodedField } from "../src/types";
 
 const FIXTURE_DIR = path.join(import.meta.dir, "..", "tests", "fixtures");
 const FIXTURE = path.join(FIXTURE_DIR, "tiny.har");
-process.env.HAR_DB_PATH = path.join(os.tmpdir(), `har-mcp-ci-${Date.now()}.db`);
+const FIXTURE_DB = getHarDbPath(FIXTURE);
 
 const config = loadConfig([]);
 const store = new Store(config);
@@ -28,28 +27,24 @@ function check(name: string, cond: boolean, detail = "") {
   }
 }
 
-// 1. index by explicit file PATH (no directory configured)
+// 1. index by explicit file PATH -> creates companion tiny.har.db
 const r1 = await store.ensureFileIndexed(FIXTURE, true);
-check("index by path -> 2 entries", r1.entries === 2, `entries=${r1.entries}`);
+check("index creates sidecar db", r1.entries === 2 && fs.existsSync(FIXTURE_DB), `db=${r1.dbPath}`);
 
-// 2. scanFiles(dir) builds the registry
-store.scanFiles(FIXTURE_DIR);
+// 2. scanFiles(dir) checks directory for *.har and reads sidecar status
+const files = store.scanFiles(FIXTURE_DIR);
 check(
-  "registry has tiny.har",
-  store.listFiles().some((f) => f.name === "tiny.har")
+  "scanFiles has tiny.har ready",
+  files.some((f) => f.name === "tiny.har" && f.status === "ready")
 );
 
 // 3. filter by explicit path
 const byPath = await store.filter({ file: FIXTURE });
-check("filter by path -> 2", byPath.length === 2, `n=${byPath.length}`);
+check("filter by path -> 2 entries", byPath.length === 2, `n=${byPath.length}`);
 
-// 4. filter across the registry (no file)
-const all = await store.filter({});
-check("filter all -> 2", all.length === 2, `n=${all.length}`);
-
-// 5. decode the protobuf response of id=2: expect {1: 42, 2: "hi"}
+// 4. decode the protobuf response of id=2: expect {1: 42, 2: "hi"}
 const e2 = await store.resolveEntry(2, FIXTURE);
-const b2 = store.getBody(e2.entry.rowid);
+const b2 = store.getBody(FIXTURE, e2.entry.rowid);
 const d = decodeBodyForDisplay(
   b2.resp_body ?? new Uint8Array(0),
   e2.entry.resp_kind ?? "protobuf",
@@ -65,13 +60,13 @@ check(
 );
 check('decode protobuf field2 == "hi"', f2?.value.type === "string" && f2.value.value === "hi");
 
-// 6. search
-const s = await store.search("example", "meta", FIXTURE, 10);
+// 5. search
+const s = await store.search(FIXTURE, "example", "meta", 10);
 check("search 'example' -> hits", s.length >= 1, `n=${s.length}`);
 
-// 7. curl
+// 6. curl
 const e1 = await store.resolveEntry(1, FIXTURE);
-const b1 = store.getBody(e1.entry.rowid);
+const b1 = store.getBody(FIXTURE, e1.entry.rowid);
 const curl = toCurl(
   e1.entry.url ?? "",
   e1.entry.method,
@@ -81,24 +76,12 @@ const curl = toCurl(
 );
 check("generate curl", curl.startsWith("curl -X GET"), curl.slice(0, 40));
 
-// 8. pruneMissing: index a temp copy, delete it, prune removes it
-const tmpHar = path.join(os.tmpdir(), `har-mcp-ci-tmp-${Date.now()}.har`);
-fs.copyFileSync(FIXTURE, tmpHar);
-await store.ensureFileIndexed(tmpHar, true);
-check("temp file registered", store.listFiles().some((f) => f.path === tmpHar));
-fs.rmSync(tmpHar);
-const pruned = store.pruneMissing();
-check(
-  "pruneMissing removed temp",
-  pruned >= 1 && !store.listFiles().some((f) => f.path === tmpHar),
-  `pruned=${pruned}`
-);
-
-// 9. forgetFile drops the fixture's index
+// 7. forgetFile drops the sidecar .har.db
 const forgotten = store.forgetFile(FIXTURE);
 check(
-  "forget removes from registry",
-  forgotten.name === "tiny.har" && !store.listFiles().some((f) => f.name === "tiny.har")
+  "forget removes sidecar .har.db",
+  forgotten.name === "tiny.har" && !fs.existsSync(FIXTURE_DB),
+  `deleted=${forgotten.dbPath}`
 );
 
 console.log(`\n==== CI RESULT: ${pass} passed, ${fail} failed ====`);
