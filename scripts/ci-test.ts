@@ -29,7 +29,23 @@ function check(name: string, cond: boolean, detail = "") {
 
 // 1. index by explicit file PATH -> creates companion tiny.har.db
 const r1 = await store.ensureFileIndexed(FIXTURE, true);
-check("index creates sidecar db", r1.entries === 2 && fs.existsSync(FIXTURE_DB), `db=${r1.dbPath}`);
+check("index starts in background", r1.status === "creating" && fs.existsSync(FIXTURE_DB), `db=${r1.dbPath}`);
+const journalMode = store.getDb(FIXTURE).db.query("PRAGMA journal_mode").get() as { journal_mode: string };
+check("uses rollback journal", journalMode.journal_mode === "delete", `mode=${journalMode.journal_mode}`);
+const fixtureDb = store.getDb(FIXTURE);
+async function waitReady(): Promise<void> {
+  for (let i = 0; i < 100; i++) {
+    const status = fixtureDb.getMeta().status;
+    if (status === "ready") return;
+    if (status === "error") throw new Error("fixture indexing failed");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  throw new Error("fixture indexing timed out");
+}
+const duplicateStart = fixtureDb.startIndex(true);
+check("repeated indexing reports creating", duplicateStart.status === "creating");
+await waitReady();
+check("index completes", fixtureDb.getMeta().entry_count === 2, `n=${fixtureDb.getMeta().entry_count}`);
 
 // 2. scanFiles(dir) checks directory for *.har and reads sidecar status
 const files = store.scanFiles(FIXTURE_DIR);

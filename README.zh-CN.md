@@ -85,23 +85,23 @@ powershell -c "irm bun.sh/install.ps1 | iex"
 }
 ```
 
-可选设置 `HAR_DB_PATH`（env）指定索引数据库位置。
-
 ### 4. 加载 HAR 并开始
 
 加载单个文件或整个目录，然后按 ID 查询：
 
 ```
-har_index { "target": "/path/to/captures" }     # 或单个 /path/to/file.har
-har_filter { "keyword": "acquire" }              # -> 得到 ID
+har_index { "target": "/path/to/captures" }     # 开始后台创建
+har_files { "dir": "/path/to/captures" }        # 轮询直到 status 为 ready
+har_filter { "keyword": "acquire" }              # ready 后查询 -> 得到 ID
 har_decode_body { "id": 254, "target": "request" }
 ```
 
-多数工具的 `file` 参数也直接接受任意 `.har` 路径——会按需自动索引，所以你甚至可以跳过 `har_index`。
+多数工具的 `file` 参数也直接接受任意 `.har` 路径——会按需启动索引；创建期间工具直接返回 `status: "creating"`。
 
 ## 加载与清理
 
 - **伴生数据库**：打开或索引 `path/to/data.har` 时，系统在同目录生成并维护 `path/to/data.har.db` 伴生数据库。
+- **后台创建**：`har_index` 启动创建后立即返回；通过 `har_files` 查看状态，数据库 ready 前的查询工具统一返回 `status: "creating"`。
 - **自动检测与复用**：已生成的 `.har.db` 会自动校验 HAR 文件的 `size` 与 `mtime`，未发生变更时秒级直读复用。
 - **手动清理**：`har_forget { file }` 直接删除对应的 `data.har.db` 文件（或开发者直接手动删除 `.har.db` 即可），HAR 抓包文件本身绝不受影响。
 
@@ -118,7 +118,7 @@ har_decode_body { "id": 254, "target": "request" }
 | 工具 | 说明 |
 |---|---|
 | `har_files` | 扫描指定目录下的 `*.har` 文件及其伴生 `.har.db` 索引状态。 |
-| `har_index` | 为单个 `.har` 文件或目录下所有 `*.har` 生成/更新对应的伴生 `.har.db`。 |
+| `har_index` | 后台启动为单个 `.har` 文件或目录下所有 `*.har` 创建对应的伴生 `.har.db`。 |
 | `har_forget` | 删除指定 `.har` 的伴生 `.har.db` 数据库文件。 |
 | `har_filter` | 过滤指定 HAR 中的条目 → 返回带 ID 的紧凑行（无 body），大文件秒回。 |
 | `har_get_by_id` | 按 Reqable ID 取指定 HAR 中的完整条目（headers + body）；二进制转 base64。 |
@@ -129,17 +129,18 @@ har_decode_body { "id": 254, "target": "request" }
 
 ### 典型流程
 
-1. `har_index { target: "/path/to/captures" }` → 加载。
-2. `har_filter { keyword: "acquire" }` → 拿到关心的 ID。
-3. `har_decode_body { id: 254, target: "request" }` → 看 protobuf。
-4. `har_diff { idA: 3, idB: 947, target: "request" }` → 精确看哪些字段不同。
-5. `har_generate_curl { id: 3 }` → 复现请求。
+1. `har_index { target: "/path/to/captures" }` → 开始加载。
+2. `har_files { dir: "/path/to/captures" }` → 轮询直到所有文件 `ready`。
+3. `har_filter { keyword: "acquire" }` → 拿到关心的 ID。
+4. `har_decode_body { id: 254, target: "request" }` → 看 protobuf。
+5. `har_diff { idA: 3, idB: 947, target: "request" }` → 精确看哪些字段不同。
+6. `har_generate_curl { id: 3 }` → 复现请求。
 
 ## 工作原理
 
-**存储**：每个 HAR 在首次被引用时用 `stream-json` 流式索引进 SQLite：
+**存储**：每个 HAR 都有同目录伴生 SQLite 数据库，首次加载时在后台用 `stream-json` 流式写入：
 
-- `files`——已索引 HAR 的注册表（路径/名字/大小/状态），以绝对路径为键。
+- `meta`——当前 HAR 的路径、大小、状态和索引时间。
 - `entries`——瘦元数据表（method/host/path/status/kind/size），建索引；过滤只扫这张表。
 - `bodies`——headers + 全量 body BLOB，仅按 ID 取，列表时永不扫描。
 - `entries_fts`——对 url/host/path/headers 建 FTS5 供 `har_search`（不可用时降级 LIKE）。

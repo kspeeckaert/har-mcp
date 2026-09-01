@@ -7,7 +7,7 @@ import { loadConfig } from "./config";
 import { diffFields, renderDiff } from "./diff";
 import { classifyKind, toCurl } from "./har";
 import { decodeBodyForDisplay, decodeMessage, renderFields, selectPath } from "./protobuf";
-import { Store } from "./store";
+import { IndexingError, Store } from "./store";
 import type { DecodedField } from "./types";
 
 const config = loadConfig();
@@ -27,6 +27,14 @@ function json(result: unknown, isError = false) {
 }
 
 function errorJson(err: unknown) {
+  if (err instanceof IndexingError) {
+    return json({
+      status: "creating",
+      message: "正在创建",
+      file: err.file,
+      dbPath: err.dbPath,
+    });
+  }
   return json({ error: err instanceof Error ? err.message : String(err) }, true);
 }
 
@@ -71,7 +79,8 @@ const server = new McpServer(
     capabilities: { tools: {} },
     instructions:
       "Analyze HAR files with schema-less protobuf/gRPC decoding. Each HAR file uses a sidecar database (<name>.har.db). " +
-      "Workflow: har_index {target: file-or-dir} to create/update the sidecar db, har_filter / har_search to find IDs, " +
+      "Workflow: call har_index {target: file-or-dir}, then poll har_files until the status is ready; " +
+      "while the index is being created, other operations return status=creating. Then use har_filter / har_search to find IDs, " +
       "then har_get_by_id / har_decode_body / har_diff / har_generate_curl by ID. " +
       "har_forget removes the sidecar .har.db file.",
   }
@@ -108,7 +117,7 @@ server.tool(
 
 server.tool(
   "har_index",
-  "Build or rebuild the companion .har.db index for a single .har file or all *.har in a directory. Streaming; handles 100MB+.",
+  "Start background creation of the companion .har.db index for a single .har file or all *.har in a directory. Poll har_files until ready; other operations return creating while it runs.",
   {
     target: z
       .string()

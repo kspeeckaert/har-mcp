@@ -29,6 +29,17 @@ function check(name: string, cond: boolean, detail = "") {
 function textOf(r: any): string {
   return (r.content?.[0]?.text ?? "") as string;
 }
+async function waitForReady(): Promise<void> {
+  for (let i = 0; i < 500; i++) {
+    const current = await client.callTool({ name: "har_files", arguments: { dir: HAR_DIR } });
+    const data = JSON.parse(textOf(current));
+    const statuses = data.files.map((f: any) => f.status);
+    if (statuses.every((s: string) => s === "ready")) return;
+    if (statuses.some((s: string) => s === "error")) throw new Error("HAR index creation failed");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error("HAR index creation timed out");
+}
 
 const tools = await client.listTools();
 const names = tools.tools.map((t) => t.name).sort();
@@ -45,6 +56,7 @@ const idx = await client.callTool({
   arguments: { target: HAR_DIR, force: true },
 });
 check("har_index ok", textOf(idx).includes("indexed"));
+await waitForReady();
 
 const files = await client.callTool({ name: "har_files", arguments: { dir: HAR_DIR } });
 check("har_files returns 7", textOf(files).includes('"count": 7'));

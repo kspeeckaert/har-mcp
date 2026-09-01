@@ -37,10 +37,14 @@ check("scan found 7 files", files.length === 7, `got ${files.length}`);
 // 2. index all
 console.log(`\n[2] index all`);
 const idx = await store.ensureAllIndexed(HAR_DIR, true);
-const total = idx.reduce((s, r) => s + r.entries, 0);
-for (const r of idx) console.log(`    ${r.name}: ${r.entries} entries in ${r.ms}ms (db=${r.dbPath})`);
+while (store.scanFiles(HAR_DIR).some((f) => f.status === "creating")) {
+  await new Promise((resolve) => setTimeout(resolve, 20));
+}
+const readyIdx = await store.ensureAllIndexed(HAR_DIR, false);
+const total = readyIdx.reduce((s, r) => s + r.entries, 0);
+for (const r of readyIdx) console.log(`    ${r.name}: ${r.entries} entries in ${r.ms}ms (db=${r.dbPath})`);
 check("indexed total == 415", total === 415, `total=${total}`);
-const big = idx.find((r) => r.name.includes("谷歌商店"));
+const big = readyIdx.find((r) => r.name.includes("谷歌商店"));
 check("big file == 385", big?.entries === 385, `big=${big?.entries}`);
 
 const bigPath = big ? big.path : files[0].path;

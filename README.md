@@ -85,23 +85,23 @@ Using the compiled release JS instead of source:
 }
 ```
 
-Optionally set `HAR_DB_PATH` (env) to choose where the index database lives.
-
 ### 4. Load HARs and go
 
 Load a single file or a whole directory, then query by ID:
 
 ```
-har_index { "target": "/path/to/captures" }     # or a single /path/to/file.har
-har_filter { "keyword": "acquire" }              # -> IDs
+har_index { "target": "/path/to/captures" }     # starts background creation
+har_files { "dir": "/path/to/captures" }        # poll until status is "ready"
+har_filter { "keyword": "acquire" }              # -> IDs, after ready
 har_decode_body { "id": 254, "target": "request" }
 ```
 
-Most tools' `file` parameter also accepts an arbitrary `.har` path directly — it is indexed on demand, so you can skip `har_index` entirely.
+Most tools' `file` parameter also accepts an arbitrary `.har` path directly — it starts indexing on demand; while indexing, the tool returns `status: "creating"`.
 
 ## Loading & cleanup
 
 - **Sidecar Database**: Opening or indexing `path/to/data.har` automatically creates and maintains `path/to/data.har.db` right next to the HAR file.
+- **Background creation**: `har_index` starts creation and returns immediately. Use `har_files` to observe the status; query tools return `status: "creating"` until the database is ready.
 - **Auto-check & reuse**: Companion `.har.db` files check `size` and `mtime` to reuse indexes without re-parsing when the file hasn't changed.
 - **Manual cleanup**: `har_forget { file }` deletes the companion `data.har.db` file (or delete it directly). The HAR file itself is never touched.
 
@@ -118,7 +118,7 @@ Most tools' `file` parameter also accepts an arbitrary `.har` path directly — 
 | Tool | Description |
 |---|---|
 | `har_files` | List `*.har` files and their companion `.har.db` index status in a directory. |
-| `har_index` | Build or update companion `.har.db` indexes for a file or a directory. |
+| `har_index` | Start background creation of companion `.har.db` indexes for a file or a directory. |
 | `har_forget` | Delete the companion `.har.db` database for a HAR file. |
 | `har_filter` | Filter entries in a HAR file → return compact rows with IDs (no bodies). |
 | `har_get_by_id` | Fetch full entry (headers + body) by Reqable ID from a HAR file. |
@@ -129,17 +129,18 @@ Most tools' `file` parameter also accepts an arbitrary `.har` path directly — 
 
 ### Typical workflow
 
-1. `har_index { target: "/path/to/captures" }` → load.
-2. `har_filter { keyword: "acquire" }` → get IDs of interest.
-3. `har_decode_body { id: 254, target: "request" }` → inspect the protobuf.
-4. `har_diff { idA: 3, idB: 947, target: "request" }` → see exactly which fields differ.
-5. `har_generate_curl { id: 3 }` → reproduce a request.
+1. `har_index { target: "/path/to/captures" }` → start loading.
+2. `har_files { dir: "/path/to/captures" }` → poll until every file is `ready`.
+3. `har_filter { keyword: "acquire" }` → get IDs of interest.
+4. `har_decode_body { id: 254, target: "request" }` → inspect the protobuf.
+5. `har_diff { idA: 3, idB: 947, target: "request" }` → see exactly which fields differ.
+6. `har_generate_curl { id: 3 }` → reproduce a request.
 
 ## How it works
 
-**Storage.** Each HAR is streamed (`stream-json`) into a SQLite index the first time it is referenced:
+**Storage.** Each HAR has its own companion SQLite database. The HAR is streamed (`stream-json`) into that database during background creation:
 
-- `files` — the registry of indexed HARs (path/name/size/status), keyed by absolute path.
+- `meta` — the status and source-file metadata for this HAR.
 - `entries` — slim, indexed metadata (method/host/path/status/kind/sizes). Filters scan only this table.
 - `bodies` — headers + full body BLOBs, fetched only by ID. Never scanned during listing.
 - `entries_fts` — FTS5 over url/host/path/headers for `har_search` (falls back to LIKE if unavailable).

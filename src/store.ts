@@ -81,11 +81,22 @@ export interface IndexResult {
   status: string;
 }
 
+export class IndexingError extends Error {
+  constructor(
+    readonly file: string,
+    readonly dbPath: string
+  ) {
+    super("正在创建");
+    this.name = "IndexingError";
+  }
+}
+
 export class HarDb {
   readonly db: Database;
   readonly harPath: string;
   readonly dbPath: string;
   private fts = false;
+  private indexPromise: Promise<IndexResult> | null = null;
 
   constructor(harPath: string) {
     this.harPath = path.resolve(harPath);
@@ -93,7 +104,6 @@ export class HarDb {
 
     fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
     this.db = new Database(this.dbPath, { create: true });
-    this.db.exec("PRAGMA journal_mode=WAL;");
     this.db.exec("PRAGMA foreign_keys=ON;");
     this.db.exec(SCHEMA);
 
@@ -168,36 +178,53 @@ export class HarDb {
     }
   }
 
-  async index(force = false): Promise<IndexResult> {
-    const name = path.basename(this.harPath);
+  startIndex(force = false): IndexResult {
+    if (this.indexPromise) return this.indexResult("creating");
     if (!fs.existsSync(this.harPath)) {
       throw new Error(`HAR file not found: ${this.harPath}`);
     }
 
     const st = fs.statSync(this.harPath);
-    if (!force && !this.needsIndex()) {
-      const meta = this.getMeta();
-      return {
-        name,
-        path: this.harPath,
-        dbPath: this.dbPath,
-        entries: meta.entry_count,
-        ms: 0,
-        status: meta.status,
-      };
-    }
+    if (!force && !this.needsIndex()) return this.indexResult("ready");
 
-    const start = Date.now();
+    const name = path.basename(this.harPath);
     this.db
       .query(
         `INSERT INTO meta (path, name, size, mtime, entry_count, status, indexed_at)
-         VALUES (?, ?, ?, ?, 0, 'indexing', ?)
+         VALUES (?, ?, ?, ?, 0, 'creating', ?)
          ON CONFLICT(path) DO UPDATE SET
-           size=excluded.size, mtime=excluded.mtime, status='indexing'`
+           size=excluded.size, mtime=excluded.mtime, status='creating'`
       )
       .run(this.harPath, name, st.size, Math.floor(st.mtimeMs), Date.now());
 
-    this.clearEntries();
+    const promise = this.buildIndex();
+    this.indexPromise = promise;
+    void promise.then(
+      () => {
+        if (this.indexPromise === promise) this.indexPromise = null;
+      },
+      () => {
+        if (this.indexPromise === promise) this.indexPromise = null;
+      }
+    );
+    return this.indexResult("creating");
+  }
+
+  private indexResult(status: string): IndexResult {
+    const meta = this.getMeta();
+    return {
+      name: path.basename(this.harPath),
+      path: this.harPath,
+      dbPath: this.dbPath,
+      entries: meta.entry_count,
+      ms: 0,
+      status,
+    };
+  }
+
+  private async buildIndex(): Promise<IndexResult> {
+    const name = path.basename(this.harPath);
+    const start = Date.now();
 
     const insertEntry = this.db.query(
       `INSERT INTO entries
@@ -218,8 +245,10 @@ export class HarDb {
 
     let count = 0;
     let seq = 0;
-    this.db.exec("BEGIN");
     try {
+      this.clearEntries();
+      this.db.exec("BEGIN");
+
       const stream = fs
         .createReadStream(this.harPath)
         .pipe(parserStream())
@@ -268,7 +297,11 @@ export class HarDb {
       }
       this.db.exec("COMMIT");
     } catch (err) {
-      this.db.exec("ROLLBACK");
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // No transaction may have been opened.
+      }
       this.db.query(`UPDATE meta SET status='error' WHERE path=?`).run(this.harPath);
       throw err;
     }
@@ -295,6 +328,10 @@ export class HarDb {
       this.db.query(`DELETE FROM entries_fts`).run();
     }
     this.db.query(`DELETE FROM entries`).run(); // cascades bodies
+  }
+
+  isCreating(): boolean {
+    return this.indexPromise !== null;
   }
 
   filter(params: Omit<FilterParams, "file">, defaultLimit = 100): EntrySummary[] {
@@ -481,12 +518,12 @@ export class Store {
     return list;
   }
 
-  async ensureFileIndexed(harPath: string, force = false): Promise<IndexResult> {
+  ensureFileIndexed(harPath: string, force = false): IndexResult {
     const db = this.getDb(harPath);
-    return await db.index(force);
+    return db.startIndex(force);
   }
 
-  async ensureAllIndexed(dir: string, force = false): Promise<IndexResult[]> {
+  ensureAllIndexed(dir: string, force = false): IndexResult[] {
     const abs = path.resolve(dir);
     if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) {
       throw new Error(`Not a directory: ${dir}`);
@@ -496,7 +533,7 @@ export class Store {
       if (f.toLowerCase().endsWith(".har")) {
         const full = path.join(abs, f);
         const db = this.getDb(full);
-        out.push(await db.index(force));
+        out.push(db.startIndex(force));
       }
     }
     return out;
@@ -505,6 +542,9 @@ export class Store {
   forgetFile(harPath: string): { name: string; path: string; dbPath: string } {
     const abs = path.resolve(harPath);
     const inst = this.dbs.get(abs);
+    if (inst?.isCreating()) {
+      throw new IndexingError(inst.harPath, inst.dbPath);
+    }
     if (inst) {
       inst.close();
       this.dbs.delete(abs);
@@ -517,18 +557,12 @@ export class Store {
   }
 
   async filter(params: FilterParams): Promise<EntrySummary[]> {
-    const db = this.getDb(params.file);
-    if (db.needsIndex()) {
-      await db.index();
-    }
+    const db = this.readyDb(params.file);
     return db.filter(params, this.config.filterLimit);
   }
 
   async resolveEntry(rid: number, file: string): Promise<ResolvedEntry> {
-    const db = this.getDb(file);
-    if (db.needsIndex()) {
-      await db.index();
-    }
+    const db = this.readyDb(file);
     const entry = db.getEntry(rid);
     const fileRow = db.getMeta();
     return { entry, file: fileRow };
@@ -545,10 +579,21 @@ export class Store {
     scope: "meta" | "body" | "all",
     limit: number
   ): Promise<EntrySummary[]> {
-    const db = this.getDb(file);
-    if (db.needsIndex()) {
-      await db.index();
-    }
+    const db = this.readyDb(file);
     return db.search(query, scope, limit);
+  }
+
+  private readyDb(file: string): HarDb {
+    const db = this.getDb(file);
+    const meta = db.getMeta();
+    if (db.isCreating()) throw new IndexingError(db.harPath, db.dbPath);
+    if (meta.status === "error") {
+      throw new Error(`HAR 索引创建失败，请重新调用 har_index: ${db.harPath}`);
+    }
+    if (db.needsIndex()) {
+      db.startIndex();
+      throw new IndexingError(db.harPath, db.dbPath);
+    }
+    return db;
   }
 }
