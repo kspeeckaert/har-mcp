@@ -1,5 +1,3 @@
-import path from "node:path";
-
 export interface Config {
   previewBytes: number;
   decodeMaxDepth: number;
@@ -9,10 +7,6 @@ export interface Config {
 function intEnv(v: string | undefined, dflt: number): number {
   const n = v ? parseInt(v, 10) : NaN;
   return Number.isFinite(n) ? n : dflt;
-}
-
-export function getHarDbPath(harPath: string): string {
-  return `${path.resolve(harPath)}.db`;
 }
 
 export function loadConfig(argv: string[] = process.argv.slice(2)): Config {

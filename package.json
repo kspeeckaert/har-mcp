@@ -1,6 +1,6 @@
 {
   "name": "har-mcp",
-  "version": "0.4.20261212",
+  "version": "0.5.20261212",
   "description": "MCP server for analyzing large HAR files with schema-less protobuf/gRPC decoding",
   "type": "module",
   "license": "MIT",
@@ -17,7 +17,6 @@
   },
   "scripts": {
     "start": "bun run src/index.ts",
-    "smoke": "bun run scripts/smoke.ts",
     "smoke:mcp": "bun run scripts/mcp-smoke.ts",
     "test:ci": "bun run scripts/ci-test.ts",
     "build": "bun build src/index.ts --compile --outfile har-mcp",

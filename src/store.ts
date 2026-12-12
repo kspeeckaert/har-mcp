@@ -1,34 +1,16 @@
 import { Database } from "bun:sqlite";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
-import path from "node:path";
+import { pipeline } from "node:stream";
 import { parserStream } from "stream-json";
 import { pick } from "stream-json/filters/pick.js";
 import { streamValues } from "stream-json/streamers/stream-values.js";
-import { getHarDbPath, type Config } from "./config";
+import type { Config } from "./config";
 import { normalizeEntry } from "./har";
-import type {
-  BodyRecord,
-  EntryRow,
-  EntrySummary,
-  HarFileRow,
-  ResolvedEntry,
-} from "./types";
-
-// Bump when the sidecar schema changes. A sidecar with another version is rebuilt.
-const SCHEMA_VERSION = 1;
+import type { BodyRecord, EntryRow, EntrySummary } from "./types";
 
 const SCHEMA = `
-CREATE TABLE IF NOT EXISTS meta (
-  path TEXT PRIMARY KEY,
-  name TEXT NOT NULL,
-  size INTEGER NOT NULL,
-  mtime INTEGER NOT NULL,
-  entry_count INTEGER DEFAULT 0,
-  invalid_started INTEGER DEFAULT 0,
-  status TEXT DEFAULT 'pending',
-  indexed_at INTEGER
-);
-CREATE TABLE IF NOT EXISTS entries (
+CREATE TABLE entries (
   rowid INTEGER PRIMARY KEY AUTOINCREMENT,
   id INTEGER,
   seq INTEGER NOT NULL,
@@ -47,12 +29,12 @@ CREATE TABLE IF NOT EXISTS entries (
   resp_size INTEGER,
   resp_kind TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_entries_host ON entries(host);
-CREATE INDEX IF NOT EXISTS idx_entries_method ON entries(method);
-CREATE INDEX IF NOT EXISTS idx_entries_status ON entries(status);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_entries_id ON entries(id);
-CREATE INDEX IF NOT EXISTS idx_entries_kind ON entries(resp_kind);
-CREATE TABLE IF NOT EXISTS bodies (
+CREATE INDEX idx_entries_host ON entries(host);
+CREATE INDEX idx_entries_method ON entries(method);
+CREATE INDEX idx_entries_status ON entries(status);
+CREATE UNIQUE INDEX idx_entries_id ON entries(id);
+CREATE INDEX idx_entries_kind ON entries(resp_kind);
+CREATE TABLE bodies (
   entry_rowid INTEGER PRIMARY KEY REFERENCES entries(rowid) ON DELETE CASCADE,
   req_headers TEXT,
   resp_headers TEXT,
@@ -63,8 +45,12 @@ CREATE TABLE IF NOT EXISTS bodies (
 );
 `;
 
+/** Bytes that har_open reads to test that the file starts like a HAR file. */
+const HEADER_BYTES = 4096;
+/** After an optional byte order mark: `{"log":{`, with any white space between tokens. */
+const HAR_START_RE = /^﻿?\s*\{\s*"log"\s*:\s*\{/;
+
 export interface FilterParams {
-  file: string;
   host?: string;
   method?: string;
   mime?: string;
@@ -75,54 +61,92 @@ export interface FilterParams {
   offset?: number;
 }
 
-export interface IndexResult {
-  name: string;
+export type LoadStatus = "creating" | "ready" | "error";
+
+export interface HarStatus {
+  handle: string;
   path: string;
-  dbPath: string;
-  entries: number;
-  ms: number;
-  status: string;
+  status: LoadStatus;
+  error?: string;
+  sizeBytes: number;
+  entryCount: number;
+  entriesWithoutTime: number;
+  incompleteEntries: number;
+  indexMs: number | null;
 }
 
+/** A query on a file whose index is still being built. */
 export class IndexingError extends Error {
-  constructor(
-    readonly file: string,
-    readonly dbPath: string
-  ) {
-    super("正在创建");
+  constructor() {
+    super("The index is still being created. Call har_status until the status is ready.");
     this.name = "IndexingError";
   }
 }
 
+export class UnknownHandleError extends Error {
+  constructor() {
+    super(
+      "Unknown handle. The server restarted or the handle was closed. Open the file again with har_open."
+    );
+    this.name = "UnknownHandleError";
+  }
+}
+
+/** Values from the log object that stage 2 of the guards tests. */
+interface LogMeta {
+  version: unknown;
+  versionSeen: boolean;
+  creatorIsObject: boolean;
+  creatorName: string | null;
+  creatorVersion: string | null;
+  entriesToken: string | null;
+}
+
+function isValueToken(name: string): boolean {
+  return name === "startObject" || name === "startArray" || name.endsWith("Value");
+}
+
+function checkVersion(meta: LogMeta): string | null {
+  if (!meta.versionSeen) return "log.version is missing.";
+  if (meta.version !== "1.2") {
+    return `Unsupported HAR version ${JSON.stringify(meta.version)}. Only version "1.2" is supported.`;
+  }
+  return null;
+}
+
+function checkLog(meta: LogMeta): string | null {
+  const v = checkVersion(meta);
+  if (v) return v;
+  if (!meta.creatorIsObject || meta.creatorName === null || meta.creatorVersion === null) {
+    return "log.creator must be an object with the strings name and version.";
+  }
+  if (meta.entriesToken !== "startArray") return "log.entries is missing or is not an array.";
+  return null;
+}
+
+/** One loaded HAR file: an in-memory SQLite database and its load state. */
 export class HarDb {
   readonly db: Database;
-  readonly harPath: string;
-  readonly dbPath: string;
+  readonly realPath: string;
+  readonly sizeBytes: number;
+  readonly handles = new Set<string>();
+  status: LoadStatus = "creating";
+  error: string | null = null;
+  entryCount = 0;
+  invalidStarted = 0;
+  incompleteEntries = 0;
+  indexMs: number | null = null;
   private fts = false;
-  private indexPromise: Promise<IndexResult> | null = null;
+  private closed = false;
 
-  constructor(harPath: string) {
-    this.harPath = path.resolve(harPath);
-    this.dbPath = getHarDbPath(this.harPath);
-
-    fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
-    this.db = new Database(this.dbPath, { create: true });
+  constructor(realPath: string, sizeBytes: number) {
+    this.realPath = realPath;
+    this.sizeBytes = sizeBytes;
+    this.db = new Database(":memory:");
     this.db.exec("PRAGMA foreign_keys=ON;");
-    const { user_version } = this.db.query("PRAGMA user_version").get() as {
-      user_version: number;
-    };
-    if (user_version !== SCHEMA_VERSION) {
-      this.db.exec(
-        "DROP TABLE IF EXISTS entries_fts; DROP TABLE IF EXISTS bodies; DROP TABLE IF EXISTS entries; DROP TABLE IF EXISTS meta;"
-      );
-    }
     this.db.exec(SCHEMA);
-    this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
-
     try {
-      this.db.exec(
-        "CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(url, host, path, headers);"
-      );
+      this.db.exec("CREATE VIRTUAL TABLE entries_fts USING fts5(url, host, path, headers);");
       this.fts = true;
     } catch {
       this.fts = false;
@@ -130,117 +154,26 @@ export class HarDb {
   }
 
   close(): void {
+    if (this.closed) return;
+    this.closed = true;
     this.db.close();
   }
 
-  getMeta(): HarFileRow {
-    const row = this.db
-      .query(`SELECT * FROM meta WHERE path = ?`)
-      .get(this.harPath) as any;
-
-    if (row) {
-      return {
-        path: row.path,
-        name: row.name,
-        dbPath: this.dbPath,
-        size: row.size,
-        mtime: row.mtime,
-        entry_count: row.entry_count,
-        invalid_started: row.invalid_started ?? 0,
-        status: row.status,
-        indexed_at: row.indexed_at,
-      };
-    }
-
-    const name = path.basename(this.harPath);
-    if (!fs.existsSync(this.harPath)) {
-      return {
-        path: this.harPath,
-        name,
-        dbPath: this.dbPath,
-        size: null,
-        mtime: null,
-        entry_count: 0,
-        invalid_started: 0,
-        status: "missing",
-        indexed_at: null,
-      };
-    }
-
-    const st = fs.statSync(this.harPath);
-    return {
-      path: this.harPath,
-      name,
-      dbPath: this.dbPath,
-      size: st.size,
-      mtime: Math.floor(st.mtimeMs),
-      entry_count: 0,
-      invalid_started: 0,
-      status: "unindexed",
-      indexed_at: null,
-    };
-  }
-
-  needsIndex(): boolean {
-    const meta = this.getMeta();
-    if (meta.status !== "ready") return true;
-    if (!fs.existsSync(this.harPath)) return false;
-    try {
-      const st = fs.statSync(this.harPath);
-      return st.size !== meta.size || Math.floor(st.mtimeMs) !== meta.mtime;
-    } catch {
-      return true;
-    }
-  }
-
-  startIndex(force = false): IndexResult {
-    if (this.indexPromise) return this.indexResult("creating");
-    if (!fs.existsSync(this.harPath)) {
-      throw new Error(`HAR file not found: ${this.harPath}`);
-    }
-
-    const st = fs.statSync(this.harPath);
-    if (!force && !this.needsIndex()) return this.indexResult("ready");
-
-    const name = path.basename(this.harPath);
-    this.db
-      .query(
-        `INSERT INTO meta (path, name, size, mtime, entry_count, status, indexed_at)
-         VALUES (?, ?, ?, ?, 0, 'creating', ?)
-         ON CONFLICT(path) DO UPDATE SET
-           size=excluded.size, mtime=excluded.mtime, status='creating'`
-      )
-      .run(this.harPath, name, st.size, Math.floor(st.mtimeMs), Date.now());
-
-    const promise = this.buildIndex();
-    this.indexPromise = promise;
-    void promise.then(
-      () => {
-        if (this.indexPromise === promise) this.indexPromise = null;
-      },
-      () => {
-        if (this.indexPromise === promise) this.indexPromise = null;
-      }
-    );
-    return this.indexResult("creating");
-  }
-
-  private indexResult(status: string): IndexResult {
-    const meta = this.getMeta();
-    return {
-      name: path.basename(this.harPath),
-      path: this.harPath,
-      dbPath: this.dbPath,
-      entries: meta.entry_count,
-      ms: 0,
-      status,
-    };
-  }
-
-  private async buildIndex(): Promise<IndexResult> {
-    const name = path.basename(this.harPath);
+  /** Stream the HAR file into the database. Sets status to ready or error. */
+  async build(): Promise<void> {
     const start = Date.now();
+    try {
+      await this.load();
+      this.status = "ready";
+      this.indexMs = Date.now() - start;
+    } catch (err) {
+      this.status = "error";
+      this.error = err instanceof Error ? err.message : String(err);
+      this.close();
+    }
+  }
 
+  private async load(): Promise<void> {
     const insertEntry = this.db.query(
       `INSERT INTO entries
         (seq, method, scheme, host, path, url, status, status_text,
@@ -258,22 +191,68 @@ export class HarDb {
         )
       : null;
 
-    let count = 0;
-    let invalidStarted = 0;
-    let seq = 0;
-    try {
-      this.clearEntries();
-      this.db.exec("BEGIN");
+    const meta: LogMeta = {
+      version: undefined,
+      versionSeen: false,
+      creatorIsObject: false,
+      creatorName: null,
+      creatorVersion: null,
+      entriesToken: null,
+    };
 
-      const stream = fs
-        .createReadStream(this.harPath)
-        .pipe(parserStream())
-        .pipe(pick.asStream({ filter: /^log\.entries\.\d+/ }))
-        .pipe(streamValues.asStream());
+    // The filter sees each value token outside the picked entries. It records
+    // the log fields that stage 2 tests, and picks each item of log.entries.
+    const filter = (stack: Array<string | number | null>, chunk: { name: string; value?: unknown }) => {
+      if (stack[0] !== "log") return false;
+      if (stack.length === 2) {
+        if (!isValueToken(chunk.name)) return false;
+        if (stack[1] === "version") {
+          meta.versionSeen = true;
+          meta.version = chunk.name === "stringValue" ? chunk.value : `<${chunk.name}>`;
+        } else if (stack[1] === "creator") {
+          meta.creatorIsObject = chunk.name === "startObject";
+        } else if (stack[1] === "entries") {
+          meta.entriesToken = chunk.name;
+        }
+        return false;
+      }
+      if (stack.length === 3 && stack[1] === "creator" && chunk.name === "stringValue") {
+        if (stack[2] === "name") meta.creatorName = String(chunk.value);
+        if (stack[2] === "version") meta.creatorVersion = String(chunk.value);
+        return false;
+      }
+      return stack.length === 3 && stack[1] === "entries" && typeof stack[2] === "number";
+    };
+
+    let seq = 0;
+    this.db.exec("BEGIN");
+    try {
+      // pipeline (not .pipe) passes a parse error on to the last stream, so the
+      // loop below throws. With .pipe, the error is unhandled and the loop hangs.
+      const stream = pipeline(
+        fs.createReadStream(this.realPath),
+        parserStream(),
+        pick.asStream({ filter }),
+        streamValues.asStream(),
+        () => {}
+      );
 
       for await (const chunk of stream as AsyncIterable<{ value: any }>) {
-        const e = normalizeEntry(chunk.value, seq++);
-        if (e.started_us === null) invalidStarted++;
+        // Fail early when the version comes before the entries, as it does in most files.
+        if (seq === 0 && meta.versionSeen) {
+          const v = checkVersion(meta);
+          if (v) throw new Error(v);
+        }
+        const raw = chunk.value;
+        const e = normalizeEntry(raw, seq++);
+        if (e.started_us === null) this.invalidStarted++;
+        if (
+          typeof raw?.request?.method !== "string" ||
+          typeof raw?.request?.url !== "string" ||
+          typeof raw?.response?.status !== "number"
+        ) {
+          this.incompleteEntries++;
+        }
         const info = insertEntry.run(
           e.seq,
           e.method,
@@ -308,8 +287,11 @@ export class HarDb {
             e.resp_headers.map((h) => `${h.name}: ${h.value}`).join("\n");
           insertFts.run(rowid, e.url ?? "", e.host ?? "", e.path ?? "", headersText);
         }
-        count++;
+        this.entryCount++;
       }
+
+      const problem = checkLog(meta);
+      if (problem) throw new Error(problem);
 
       // Entry ID: position after a sort by startedDateTime. Entries without a
       // valid time go last. Equal times keep their order in the file.
@@ -327,48 +309,13 @@ export class HarDb {
       try {
         this.db.exec("ROLLBACK");
       } catch {
-        // No transaction may have been opened.
+        // The transaction is already gone.
       }
-      this.db.query(`UPDATE meta SET status='error' WHERE path=?`).run(this.harPath);
       throw err;
     }
-
-    const currentSt = fs.statSync(this.harPath);
-    this.db
-      .query(
-        `UPDATE meta SET status='ready', entry_count=?, invalid_started=?, indexed_at=?, size=?, mtime=? WHERE path=?`
-      )
-      .run(
-        count,
-        invalidStarted,
-        Date.now(),
-        currentSt.size,
-        Math.floor(currentSt.mtimeMs),
-        this.harPath
-      );
-
-    return {
-      name,
-      path: this.harPath,
-      dbPath: this.dbPath,
-      entries: count,
-      ms: Date.now() - start,
-      status: "ready",
-    };
   }
 
-  private clearEntries(): void {
-    if (this.fts) {
-      this.db.query(`DELETE FROM entries_fts`).run();
-    }
-    this.db.query(`DELETE FROM entries`).run(); // cascades bodies
-  }
-
-  isCreating(): boolean {
-    return this.indexPromise !== null;
-  }
-
-  filter(params: Omit<FilterParams, "file">, defaultLimit = 100): EntrySummary[] {
+  filter(params: FilterParams, defaultLimit: number): EntrySummary[] {
     const where: string[] = [];
     const args: any[] = [];
 
@@ -399,7 +346,7 @@ export class HarDb {
     }
 
     const sql = `
-      SELECT rowid, id, seq, method, host, path, status, resp_size, resp_kind, resp_mime
+      SELECT id, seq, method, host, path, status, resp_size, resp_kind, resp_mime
       FROM entries
       ${where.length ? "WHERE " + where.join(" AND ") : ""}
       ORDER BY id
@@ -407,35 +354,21 @@ export class HarDb {
     args.push(params.limit ?? defaultLimit, params.offset ?? 0);
 
     const rows = this.db.query(sql).all(...args) as any[];
-    const fileName = path.basename(this.harPath);
-    return rows.map((r) => ({
-      id: r.id,
-      file: fileName,
-      seq: r.seq,
-      method: r.method,
-      host: r.host,
-      path: r.path,
-      status: r.status,
-      respSize: r.resp_size,
-      respKind: r.resp_kind,
-      respMime: r.resp_mime,
-    }));
+    return rows.map(toSummary);
   }
 
   getEntry(id: number): EntryRow {
-    const entry = this.db
-      .query(`SELECT * FROM entries WHERE id=?`)
-      .get(id) as EntryRow | undefined;
-    if (!entry) {
-      throw new Error(`No entry with id=${id} in ${path.basename(this.harPath)}`);
-    }
+    const entry = this.db.query(`SELECT * FROM entries WHERE id=?`).get(id) as
+      | EntryRow
+      | undefined;
+    if (!entry) throw new Error(`No entry with id=${id}.`);
     return entry;
   }
 
   getBody(rowid: number): BodyRecord {
-    const row = this.db
-      .query(`SELECT * FROM bodies WHERE entry_rowid=?`)
-      .get(rowid) as any | undefined;
+    const row = this.db.query(`SELECT * FROM bodies WHERE entry_rowid=?`).get(rowid) as
+      | any
+      | undefined;
     if (!row) {
       return {
         req_headers: null,
@@ -456,11 +389,7 @@ export class HarDb {
     };
   }
 
-  search(
-    query: string,
-    scope: "meta" | "body" | "all",
-    limit: number
-  ): EntrySummary[] {
+  search(query: string, scope: "meta" | "body" | "all", limit: number): EntrySummary[] {
     const rowids = new Set<number>();
 
     if ((scope === "meta" || scope === "all") && this.fts) {
@@ -494,138 +423,135 @@ export class HarDb {
          WHERE rowid IN (${placeholders}) ORDER BY id`
       )
       .all(...ids) as any[];
-    const fileName = path.basename(this.harPath);
-    return rows.map((r) => ({
-      id: r.id,
-      file: fileName,
-      seq: r.seq,
-      method: r.method,
-      host: r.host,
-      path: r.path,
-      status: r.status,
-      respSize: r.resp_size,
-      respKind: r.resp_kind,
-      respMime: r.resp_mime,
-    }));
+    return rows.map(toSummary);
   }
 }
 
+function toSummary(r: any): EntrySummary {
+  return {
+    id: r.id,
+    seq: r.seq,
+    method: r.method,
+    host: r.host,
+    path: r.path,
+    status: r.status,
+    respSize: r.resp_size,
+    respKind: r.resp_kind,
+    respMime: r.resp_mime,
+  };
+}
+
+/** Stage 1 of the guards: runs before har_open creates a handle. */
+function checkFile(filePath: string): { realPath: string; sizeBytes: number } {
+  let realPath: string;
+  try {
+    realPath = fs.realpathSync(filePath);
+  } catch {
+    throw new Error(`File not found: ${filePath}`);
+  }
+  const st = fs.statSync(realPath);
+  if (!st.isFile()) throw new Error(`Not a regular file: ${filePath}`);
+
+  const fd = fs.openSync(realPath, "r");
+  let head: string;
+  try {
+    const buf = Buffer.alloc(Math.min(HEADER_BYTES, st.size));
+    const n = fs.readSync(fd, buf, 0, buf.length, 0);
+    head = buf.subarray(0, n).toString("utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (!HAR_START_RE.test(head)) {
+    throw new Error(`Not a HAR file: the file does not start with a log object: ${filePath}`);
+  }
+  return { realPath, sizeBytes: st.size };
+}
+
+/** All loaded HAR files and the handles that point to them. */
 export class Store {
-  private dbs = new Map<string, HarDb>();
+  private files = new Map<string, HarDb>();
+  private handles = new Map<string, HarDb>();
 
   constructor(private config: Config) {}
 
-  close(): void {
-    for (const db of this.dbs.values()) {
-      db.close();
+  /** Open a HAR file. Returns a new handle. Indexing runs in the background. */
+  open(filePath: string): { handle: string; db: HarDb } {
+    const { realPath, sizeBytes } = checkFile(filePath);
+    let db = this.files.get(realPath);
+    if (!db || db.status === "error") {
+      db = new HarDb(realPath, sizeBytes);
+      this.files.set(realPath, db);
+      void db.build();
     }
-    this.dbs.clear();
+    const handle = randomUUID();
+    db.handles.add(handle);
+    this.handles.set(handle, db);
+    return { handle, db };
   }
 
-  getDb(harPath: string): HarDb {
-    const abs = path.resolve(harPath);
-    let inst = this.dbs.get(abs);
-    if (!inst) {
-      inst = new HarDb(abs);
-      this.dbs.set(abs, inst);
+  /** Release a handle. Frees the database when no handles remain for the file. */
+  close(handle: string): { freed: boolean } {
+    const db = this.lookup(handle);
+    this.handles.delete(handle);
+    db.handles.delete(handle);
+    if (db.handles.size > 0) return { freed: false };
+    if (this.files.get(db.realPath) === db) this.files.delete(db.realPath);
+    db.close();
+    return { freed: true };
+  }
+
+  status(handle: string): HarStatus {
+    const db = this.lookup(handle);
+    return {
+      handle,
+      path: db.realPath,
+      status: db.status,
+      ...(db.error ? { error: db.error } : {}),
+      sizeBytes: db.sizeBytes,
+      entryCount: db.entryCount,
+      entriesWithoutTime: db.invalidStarted,
+      incompleteEntries: db.incompleteEntries,
+      indexMs: db.indexMs,
+    };
+  }
+
+  /** The database for a handle, ready for queries. */
+  ready(handle: string): HarDb {
+    const db = this.lookup(handle);
+    if (db.status === "creating") throw new IndexingError();
+    if (db.status === "error") {
+      throw new Error(`Indexing failed: ${db.error}. Open the file again with har_open to retry.`);
     }
-    return inst;
+    return db;
   }
 
-  // Scan a directory and return status for every *.har found in it
-  scanFiles(dir: string): HarFileRow[] {
-    const abs = path.resolve(dir);
-    if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) {
-      throw new Error(`Not a directory: ${dir}`);
-    }
-    const list: HarFileRow[] = [];
-    for (const f of fs.readdirSync(abs)) {
-      if (f.toLowerCase().endsWith(".har")) {
-        const full = path.join(abs, f);
-        const db = this.getDb(full);
-        list.push(db.getMeta());
-      }
-    }
-    list.sort((a, b) => a.name.localeCompare(b.name));
-    return list;
+  filter(handle: string, params: FilterParams): EntrySummary[] {
+    return this.ready(handle).filter(params, this.config.filterLimit);
   }
 
-  ensureFileIndexed(harPath: string, force = false): IndexResult {
-    const db = this.getDb(harPath);
-    return db.startIndex(force);
-  }
-
-  ensureAllIndexed(dir: string, force = false): IndexResult[] {
-    const abs = path.resolve(dir);
-    if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) {
-      throw new Error(`Not a directory: ${dir}`);
-    }
-    const out: IndexResult[] = [];
-    for (const f of fs.readdirSync(abs)) {
-      if (f.toLowerCase().endsWith(".har")) {
-        const full = path.join(abs, f);
-        const db = this.getDb(full);
-        out.push(db.startIndex(force));
-      }
-    }
-    return out;
-  }
-
-  forgetFile(harPath: string): { name: string; path: string; dbPath: string } {
-    const abs = path.resolve(harPath);
-    const inst = this.dbs.get(abs);
-    if (inst?.isCreating()) {
-      throw new IndexingError(inst.harPath, inst.dbPath);
-    }
-    if (inst) {
-      inst.close();
-      this.dbs.delete(abs);
-    }
-    const dbPath = getHarDbPath(abs);
-    if (fs.existsSync(dbPath)) fs.unlinkSync(dbPath);
-    if (fs.existsSync(`${dbPath}-wal`)) fs.unlinkSync(`${dbPath}-wal`);
-    if (fs.existsSync(`${dbPath}-shm`)) fs.unlinkSync(`${dbPath}-shm`);
-    return { name: path.basename(abs), path: abs, dbPath };
-  }
-
-  async filter(params: FilterParams): Promise<EntrySummary[]> {
-    const db = this.readyDb(params.file);
-    return db.filter(params, this.config.filterLimit);
-  }
-
-  async resolveEntry(id: number, file: string): Promise<ResolvedEntry> {
-    const db = this.readyDb(file);
-    const entry = db.getEntry(id);
-    const fileRow = db.getMeta();
-    return { entry, file: fileRow };
-  }
-
-  getBody(file: string, rowid: number): BodyRecord {
-    const db = this.getDb(file);
-    return db.getBody(rowid);
-  }
-
-  async search(
-    file: string,
+  search(
+    handle: string,
     query: string,
     scope: "meta" | "body" | "all",
     limit: number
-  ): Promise<EntrySummary[]> {
-    const db = this.readyDb(file);
-    return db.search(query, scope, limit);
+  ): EntrySummary[] {
+    return this.ready(handle).search(query, scope, limit);
   }
 
-  private readyDb(file: string): HarDb {
-    const db = this.getDb(file);
-    const meta = db.getMeta();
-    if (db.isCreating()) throw new IndexingError(db.harPath, db.dbPath);
-    if (meta.status === "error") {
-      throw new Error(`HAR 索引创建失败，请重新调用 har_index: ${db.harPath}`);
-    }
-    if (db.needsIndex()) {
-      db.startIndex();
-      throw new IndexingError(db.harPath, db.dbPath);
-    }
+  /** Number of loaded files. For tests. */
+  get fileCount(): number {
+    return this.files.size;
+  }
+
+  closeAll(): void {
+    for (const db of this.files.values()) db.close();
+    this.files.clear();
+    this.handles.clear();
+  }
+
+  private lookup(handle: string): HarDb {
+    const db = this.handles.get(handle);
+    if (!db) throw new UnknownHandleError();
     return db;
   }
 }

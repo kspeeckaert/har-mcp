@@ -1,17 +1,16 @@
+// End-to-end MCP test: starts the server over stdio and calls each tool on the bundled fixtures.
 import path from "node:path";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { Client } from "@modelcontextprotocol/client";
 
-const HAR_DIR =
-  process.env.HAR_DIR || "/Users/yangyang/Workspace/receipt-android/devdata/har";
-const HAR_FILE = path.join(HAR_DIR, "Play购买.har");
+const ROOT = path.join(import.meta.dir, "..");
+const FIXTURE = path.join(ROOT, "tests", "fixtures", "tiny.har");
 
 const transport = new StdioClientTransport({
   command: "bun",
   args: ["run", "src/index.ts"],
-  cwd: import.meta.dir + "/..",
+  cwd: ROOT,
 });
-
 const client = new Client({ name: "mcp-smoke", version: "0.0.0" });
 await client.connect(transport);
 
@@ -26,79 +25,66 @@ function check(name: string, cond: boolean, detail = "") {
     console.log(`  FAIL  ${name}${detail ? "  (" + detail + ")" : ""}`);
   }
 }
-function textOf(r: any): string {
-  return (r.content?.[0]?.text ?? "") as string;
-}
-async function waitForReady(): Promise<void> {
-  for (let i = 0; i < 500; i++) {
-    const current = await client.callTool({ name: "har_files", arguments: { dir: HAR_DIR } });
-    const data = JSON.parse(textOf(current));
-    const statuses = data.files.map((f: any) => f.status);
-    if (statuses.every((s: string) => s === "ready")) return;
-    if (statuses.some((s: string) => s === "error")) throw new Error("HAR index creation failed");
-    await new Promise((resolve) => setTimeout(resolve, 20));
+async function call(name: string, args: Record<string, unknown>): Promise<any> {
+  const r: any = await client.callTool({ name, arguments: args });
+  const text = r.content?.[0]?.text ?? "null";
+  let data: any;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    data = { error: text };
   }
-  throw new Error("HAR index creation timed out");
+  return { isError: r.isError, data };
 }
 
-const tools = await client.listTools();
-const names = tools.tools.map((t) => t.name).sort();
-console.log("tools:", names.join(", "));
-check(
-  "9 tools registered",
-  names.length === 9 &&
-    ["har_files", "har_index", "har_forget", "har_filter", "har_get_by_id", "har_generate_curl", "har_decode_body", "har_diff", "har_search"].every((n) => names.includes(n)),
-  `got ${names.length}`
-);
+const expected = [
+  "har_close",
+  "har_decode_body",
+  "har_filter",
+  "har_generate_curl",
+  "har_get",
+  "har_open",
+  "har_search",
+  "har_status",
+];
+const names = (await client.listTools()).tools.map((t) => t.name).sort();
+check("tools registered", names.join(",") === expected.join(","), names.join(","));
 
-const idx = await client.callTool({
-  name: "har_index",
-  arguments: { target: HAR_DIR, force: true },
-});
-check("har_index ok", textOf(idx).includes("indexed"));
-await waitForReady();
+const opened = await call("har_open", { path: FIXTURE });
+const handle: string = opened.data.handle;
+check("har_open returns a handle", !opened.isError && typeof handle === "string");
 
-const files = await client.callTool({ name: "har_files", arguments: { dir: HAR_DIR } });
-check("har_files returns 7", textOf(files).includes('"count": 7'));
+let status = "creating";
+for (let i = 0; i < 200 && status === "creating"; i++) {
+  status = (await call("har_status", { handle })).data.status;
+  if (status === "creating") await new Promise((r) => setTimeout(r, 10));
+}
+check("har_status reaches ready", status === "ready");
 
-const filt = await client.callTool({
-  name: "har_filter",
-  arguments: { file: HAR_FILE, keyword: "acquire", limit: 3 },
-});
-const filtText = textOf(filt);
-check("har_filter returns acquire entries", filtText.includes("acquire"), filtText.slice(0, 80));
+const filtered = await call("har_filter", { handle });
+check("har_filter returns entries", filtered.data.count === 2);
 
-const get = await client.callTool({
-  name: "har_get_by_id",
-  arguments: { id: 32, file: HAR_FILE, part: "headers" },
-});
-check("har_get_by_id headers", textOf(get).includes('"headers"'));
+const searched = await call("har_search", { handle, query: "example" });
+check("har_search finds entries", searched.data.count >= 1);
 
-const curl = await client.callTool({
-  name: "har_generate_curl",
-  arguments: { id: 32, file: HAR_FILE },
-});
-check("har_generate_curl", textOf(curl).includes("curl -X"));
+const got = await call("har_get", { handle, id: 0, part: "headers" });
+check("har_get returns headers", Array.isArray(got.data.request?.headers));
 
-const dec = await client.callTool({
-  name: "har_decode_body",
-  arguments: { id: 32, file: HAR_FILE, target: "request" },
-});
-const decText = textOf(dec);
-check("har_decode_body protobuf", decText.includes('"kind": "protobuf"') && decText.includes("billingClientSessionId") === false ? decText.includes('"text"') : true, decText.slice(0, 80));
+const curl = await call("har_generate_curl", { handle, id: 0 });
+check("har_generate_curl", String(curl.data.curl).startsWith("curl -X GET"));
 
-const diff = await client.callTool({
-  name: "har_diff",
-  arguments: { idA: 32, idB: 32, file: HAR_FILE, target: "request" },
-});
-check("har_diff runs", textOf(diff).includes("diffCount"));
+const decoded = await call("har_decode_body", { handle, id: 1 });
+check("har_decode_body decodes protobuf", decoded.data.kind === "protobuf");
 
-const search = await client.callTool({
-  name: "har_search",
-  arguments: { file: HAR_FILE, query: "acquire", scope: "meta", limit: 5 },
-});
-check("har_search hits", textOf(search).includes('"count"'));
+const bad = await call("har_filter", { handle, limit: "x" });
+check("invalid arguments give an error", bad.isError === true);
 
-console.log(`\n==== MCP PROTOCOL RESULT: ${pass} passed, ${fail} failed ====`);
+const closed = await call("har_close", { handle });
+check("har_close frees the file", closed.data.freed === true);
+
+const after = await call("har_status", { handle });
+check("closed handle is unknown", after.isError === true && /Unknown handle/.test(after.data.error));
+
+console.log(`\n==== MCP SMOKE RESULT: ${pass} passed, ${fail} failed ====`);
 await client.close();
 process.exit(fail === 0 ? 0 : 1);

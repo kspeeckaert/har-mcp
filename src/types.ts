@@ -1,15 +1,3 @@
-export interface HarFileRow {
-  path: string;
-  name: string;
-  dbPath: string;
-  size: number | null;
-  mtime: number | null;
-  entry_count: number;
-  invalid_started: number;
-  status: string;
-  indexed_at: number | null;
-}
-
 export interface EntryRow {
   rowid: number;
   id: number;
@@ -32,7 +20,6 @@ export interface EntryRow {
 
 export interface EntrySummary {
   id: number;
-  file: string;
   seq: number;
   method: string | null;
   host: string | null;
@@ -50,11 +37,6 @@ export interface BodyRecord {
   resp_body: Uint8Array | null;
   req_body_enc: string | null;
   resp_body_enc: string | null;
-}
-
-export interface ResolvedEntry {
-  entry: EntryRow;
-  file: HarFileRow;
 }
 
 export type WireValue =

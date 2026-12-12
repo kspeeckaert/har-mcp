@@ -1,17 +1,10 @@
 #!/usr/bin/env bun
-import fs from "node:fs";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { loadConfig } from "./config";
-import { diffFields, renderDiff } from "./diff";
 import { classifyKind, toCurl } from "./har";
-import {
-  decodeBodyForDisplay,
-  decodeMessage,
-  renderFields,
-  selectPath,
-} from "./protobuf";
+import { decodeBodyForDisplay, renderFields, selectPath } from "./protobuf";
 import { IndexingError, Store } from "./store";
 import type { DecodedField } from "./types";
 
@@ -33,12 +26,7 @@ function json(result: unknown, isError = false) {
 
 function errorJson(err: unknown) {
   if (err instanceof IndexingError) {
-    return json({
-      status: "creating",
-      message: "正在创建",
-      file: err.file,
-      dbPath: err.dbPath,
-    });
+    return json({ status: "creating", message: err.message });
   }
   return json({ error: err instanceof Error ? err.message : String(err) }, true);
 }
@@ -78,44 +66,37 @@ function parseHeaders(s: string | null): Array<{ name: string; value: string }> 
   }
 }
 
+const handleArg = z.string().describe("Handle from har_open.");
+const idArg = z.number().describe("Entry ID from har_filter or har_search.");
+
 const server = new McpServer(
-  { name: "har-mcp", version: "0.4.20261212" },
+  { name: "har-mcp", version: "0.5.20261212" },
   {
     capabilities: { tools: {} },
     instructions:
-      "Analyze HAR files with schema-less protobuf/gRPC decoding. Each HAR file uses a sidecar database (<name>.har.db). " +
-      "Workflow: call har_index {target: file-or-dir}, then poll har_files until the status is ready; " +
-      "while the index is being created, other operations return status=creating. Then use har_filter / har_search to find IDs, " +
-      "then har_get_by_id / har_decode_body / har_diff / har_generate_curl by ID. " +
-      "har_forget removes the sidecar .har.db file.",
+      "Analyze HAR 1.2 files with schema-less protobuf/gRPC decoding. " +
+      "Call har_open with the path of a .har file. It returns a handle and indexes the file in memory, in the background. " +
+      "Call har_status with the handle until the status is ready. " +
+      "Then use har_filter or har_search to find entry IDs, and har_get, har_decode_body or har_generate_curl to read an entry. " +
+      "Entry IDs start at 0 and follow the order of startedDateTime. " +
+      "Call har_close when you no longer need the file. " +
+      "If a tool reports an unknown handle, the server restarted: call har_open again.",
   }
 );
 
 server.registerTool(
-  "har_files",
+  "har_open",
   {
     description:
-      "List HAR files and their companion .har.db index status in a directory.",
+      "Open a HAR 1.2 file by path. Returns a handle for the other tools. The file is indexed in memory, in the background; call har_status until the status is ready.",
     inputSchema: z.object({
-      dir: z.string().describe("Directory to scan *.har files from (e.g. '.' or path)."),
+      path: z.string().describe("Path of the .har file."),
     }),
   },
-  async ({ dir }) => {
+  async ({ path }) => {
     try {
-      const files = store.scanFiles(dir);
-      return json({
-        count: files.length,
-        files: files.map((f) => ({
-          name: f.name,
-          path: f.path,
-          dbPath: f.dbPath,
-          sizeBytes: f.size,
-          entryCount: f.entry_count,
-          entriesWithoutTime: f.invalid_started,
-          status: f.status,
-          indexedAt: f.indexed_at,
-        })),
-      });
+      const { handle, db } = store.open(path);
+      return json({ handle, path: db.realPath, status: db.status, sizeBytes: db.sizeBytes });
     } catch (e) {
       return errorJson(e);
     }
@@ -123,26 +104,15 @@ server.registerTool(
 );
 
 server.registerTool(
-  "har_index",
+  "har_status",
   {
     description:
-      "Start background creation of the companion .har.db index for a single .har file or all *.har in a directory. Poll har_files until ready; other operations return creating while it runs.",
-    inputSchema: z.object({
-      target: z
-        .string()
-        .describe("A .har file path or a directory containing *.har files."),
-      force: z.boolean().optional().describe("Force re-index even if up to date."),
-    }),
+      "Status of an opened HAR file: creating, ready, or error with the reason. Also the entry count and counts of entries without a valid time or without a method, URL or status.",
+    inputSchema: z.object({ handle: handleArg }),
   },
-  async ({ target, force }) => {
+  async ({ handle }) => {
     try {
-      let results;
-      if (fs.existsSync(target) && fs.statSync(target).isDirectory()) {
-        results = await store.ensureAllIndexed(target, force ?? false);
-      } else {
-        results = [await store.ensureFileIndexed(target, force ?? false)];
-      }
-      return json({ indexed: results });
+      return json(store.status(handle));
     } catch (e) {
       return errorJson(e);
     }
@@ -150,18 +120,15 @@ server.registerTool(
 );
 
 server.registerTool(
-  "har_forget",
+  "har_close",
   {
     description:
-      "Delete the companion .har.db file for a .har file. The HAR file itself is never touched.",
-    inputSchema: z.object({
-      file: z.string().describe(".har file path to remove the database for."),
-    }),
+      "Release a handle. The server frees the memory of the file when no handles remain for it.",
+    inputSchema: z.object({ handle: handleArg }),
   },
-  async ({ file }) => {
+  async ({ handle }) => {
     try {
-      const r = store.forgetFile(file);
-      return json({ forgotten: r });
+      return json({ closed: handle, ...store.close(handle) });
     } catch (e) {
       return errorJson(e);
     }
@@ -172,9 +139,9 @@ server.registerTool(
   "har_filter",
   {
     description:
-      "Filter entries in a HAR file and return matching IDs (compact rows, no bodies). Fast even on huge HARs.",
+      "Filter the entries of an opened HAR file. Returns compact rows with entry IDs, no bodies, in ID order.",
     inputSchema: z.object({
-      file: z.string().describe("The .har file path to query."),
+      handle: handleArg,
       host: z.string().optional(),
       method: z.string().optional(),
       mime: z.string().optional(),
@@ -187,9 +154,9 @@ server.registerTool(
       offset: z.number().optional(),
     }),
   },
-  async (args) => {
+  async ({ handle, ...params }) => {
     try {
-      const rows = await store.filter(args);
+      const rows = store.filter(handle, params);
       return json({ count: rows.length, entries: rows });
     } catch (e) {
       return errorJson(e);
@@ -198,30 +165,47 @@ server.registerTool(
 );
 
 server.registerTool(
-  "har_get_by_id",
+  "har_search",
   {
     description:
-      "Fetch a full entry (headers + body) from a HAR file by its entry ID. Binary bodies are base64; large bodies are previewed unless full:true.",
+      "Keyword search in an opened HAR file: url/host/headers (meta) and optionally text and JSON bodies. Returns compact rows with entry IDs.",
     inputSchema: z.object({
-      file: z.string().describe("The .har file path."),
-      id: z.number().describe("Entry ID from har_filter or har_search."),
-      part: z.enum(["all", "request", "response", "headers"]).optional(),
-      full: z
-        .boolean()
-        .optional()
-        .describe("Return full body without preview truncation."),
+      handle: handleArg,
+      query: z.string(),
+      scope: z.enum(["meta", "body", "all"]).optional(),
+      limit: z.number().optional(),
     }),
   },
-  async ({ file, id, part, full }) => {
+  async ({ handle, query, scope, limit }) => {
     try {
-      const { entry, file: f } = await store.resolveEntry(id, file);
-      const body = store.getBody(file, entry.rowid);
+      const rows = store.search(handle, query, scope ?? "meta", limit ?? config.filterLimit);
+      return json({ count: rows.length, entries: rows });
+    } catch (e) {
+      return errorJson(e);
+    }
+  }
+);
+
+server.registerTool(
+  "har_get",
+  {
+    description:
+      "Headers and body of one entry. Binary bodies are base64. Large bodies are previewed unless full:true.",
+    inputSchema: z.object({
+      handle: handleArg,
+      id: idArg,
+      part: z.enum(["all", "request", "response", "headers"]).optional(),
+      full: z.boolean().optional().describe("Return full body without preview truncation."),
+    }),
+  },
+  async ({ handle, id, part, full }) => {
+    try {
+      const db = store.ready(handle);
+      const entry = db.getEntry(id);
+      const body = db.getBody(entry.rowid);
       const p = part ?? "all";
       const out: Record<string, unknown> = {
         id: entry.id,
-        file: f.name,
-        path: f.path,
-        dbPath: f.dbPath,
         seq: entry.seq,
         method: entry.method,
         url: entry.url,
@@ -260,16 +244,14 @@ server.registerTool(
 server.registerTool(
   "har_generate_curl",
   {
-    description: "Generate a cURL command for an entry in a HAR file by its entry ID.",
-    inputSchema: z.object({
-      file: z.string().describe("The .har file path."),
-      id: z.number().describe("Entry ID from har_filter or har_search."),
-    }),
+    description: "Generate a cURL command for one entry.",
+    inputSchema: z.object({ handle: handleArg, id: idArg }),
   },
-  async ({ file, id }) => {
+  async ({ handle, id }) => {
     try {
-      const { entry } = await store.resolveEntry(id, file);
-      const body = store.getBody(file, entry.rowid);
+      const db = store.ready(handle);
+      const entry = db.getEntry(id);
+      const body = db.getBody(entry.rowid);
       const curl = toCurl(
         entry.url ?? "",
         entry.method,
@@ -277,7 +259,7 @@ server.registerTool(
         body.req_body ?? new Uint8Array(0),
         (body.req_body_enc as "text" | "binary") ?? "text"
       );
-      return json({ id: entry.id, file, curl });
+      return json({ id: entry.id, curl });
     } catch (e) {
       return errorJson(e);
     }
@@ -290,24 +272,22 @@ server.registerTool(
     description:
       "Decode an entry body as schema-less protobuf (auto base64/gzip/gRPC). Returns a field tree (text + optional structured). Use path to focus a sub-field, e.g. '1.11'.",
     inputSchema: z.object({
-      file: z.string().describe("The .har file path."),
-      id: z.number().describe("Entry ID from har_filter or har_search."),
+      handle: handleArg,
+      id: idArg,
       target: z.enum(["request", "response"]).optional(),
       path: z
         .string()
         .optional()
         .describe("Dotted field-number path to focus, e.g. '1.11'."),
       maxDepth: z.number().optional(),
-      full: z
-        .boolean()
-        .optional()
-        .describe("Include the structured field tree in output."),
+      full: z.boolean().optional().describe("Include the structured field tree in output."),
     }),
   },
-  async ({ file, id, target, path, maxDepth, full }) => {
+  async ({ handle, id, target, path, maxDepth, full }) => {
     try {
-      const { entry } = await store.resolveEntry(id, file);
-      const body = store.getBody(file, entry.rowid);
+      const db = store.ready(handle);
+      const entry = db.getEntry(id);
+      const body = db.getBody(entry.rowid);
       const isReq = target === "request";
       const buf = isReq ? body.req_body : body.resp_body;
       const mime = isReq ? entry.req_mime : entry.resp_mime;
@@ -321,7 +301,6 @@ server.registerTool(
 
       const out: Record<string, unknown> = {
         id: entry.id,
-        file,
         target: isReq ? "request" : "response",
         kind: decoded.kind,
         sizeBytes: buf?.length ?? 0,
@@ -358,85 +337,6 @@ server.registerTool(
   }
 );
 
-server.registerTool(
-  "har_diff",
-  {
-    description:
-      "Field-level diff of two decoded protobuf bodies (by entry IDs). Useful for comparing a successful UI request vs a constructed one.",
-    inputSchema: z.object({
-      file: z.string().describe("The .har file path."),
-      idA: z.number(),
-      idB: z.number(),
-      target: z.enum(["request", "response"]).optional(),
-      maxDepth: z.number().optional(),
-    }),
-  },
-  async ({ file, idA, idB, target, maxDepth }) => {
-    try {
-      const isReq = target === "request";
-      const decode = async (id: number): Promise<DecodedField[]> => {
-        const { entry } = await store.resolveEntry(id, file);
-        const body = store.getBody(file, entry.rowid);
-        const buf = isReq ? body.req_body : body.resp_body;
-        const kind = isReq
-          ? classifyKind(entry.req_mime ?? undefined, buf ?? new Uint8Array(0))
-          : (entry.resp_kind ?? "protobuf");
-        const d = decodeBodyForDisplay(buf ?? new Uint8Array(0), kind, {
-          maxDepth: maxDepth ?? config.decodeMaxDepth,
-        });
-        if (d.frames && d.frames.length > 0) return d.frames[0];
-        return (
-          d.fields ??
-          decodeMessage(buf ?? new Uint8Array(0), {
-            maxDepth: maxDepth ?? config.decodeMaxDepth,
-          })
-        );
-      };
-      const fa = await decode(idA);
-      const fb = await decode(idB);
-      const lines = diffFields(fa, fb);
-      return json({
-        file,
-        idA,
-        idB,
-        target: isReq ? "request" : "response",
-        diffCount: lines.length,
-        text: renderDiff(lines),
-        lines,
-      });
-    } catch (e) {
-      return errorJson(e);
-    }
-  }
-);
-
-server.registerTool(
-  "har_search",
-  {
-    description:
-      "Keyword search across url/host/headers (meta, FTS) and optionally decoded text bodies in a HAR file. Returns matching IDs.",
-    inputSchema: z.object({
-      file: z.string().describe("The .har file path to search."),
-      query: z.string(),
-      scope: z.enum(["meta", "body", "all"]).optional(),
-      limit: z.number().optional(),
-    }),
-  },
-  async ({ file, query, scope, limit }) => {
-    try {
-      const rows = await store.search(
-        file,
-        query,
-        scope ?? "meta",
-        limit ?? config.filterLimit
-      );
-      return json({ count: rows.length, entries: rows });
-    } catch (e) {
-      return errorJson(e);
-    }
-  }
-);
-
 const transport = new StdioServerTransport();
 await server.connect(transport);
-console.error("har-mcp ready: per-har sidecar db architecture active");
+console.error("har-mcp ready: in-memory index, handle-based tools");
