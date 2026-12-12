@@ -1,6 +1,6 @@
 {
   "name": "har-mcp",
-  "version": "0.2.0",
+  "version": "0.3.20261212",
   "description": "MCP server for analyzing large HAR files with schema-less protobuf/gRPC decoding",
   "type": "module",
   "license": "MIT",
@@ -10,8 +10,7 @@
     "har",
     "protobuf",
     "grpc",
-    "reverse-engineering",
-    "reqable"
+    "reverse-engineering"
   ],
   "bin": {
     "har-mcp": "src/index.ts"

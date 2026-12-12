@@ -3,7 +3,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { getHarDbPath, loadConfig } from "../src/config";
-import { toCurl } from "../src/har";
+import { parseStartedUs, toCurl } from "../src/har";
 import { decodeBodyForDisplay } from "../src/protobuf";
 import { Store } from "../src/store";
 import type { DecodedField } from "../src/types";
@@ -58,8 +58,8 @@ check(
 const byPath = await store.filter({ file: FIXTURE });
 check("filter by path -> 2 entries", byPath.length === 2, `n=${byPath.length}`);
 
-// 4. decode the protobuf response of id=2: expect {1: 42, 2: "hi"}
-const e2 = await store.resolveEntry(2, FIXTURE);
+// 4. decode the protobuf response of id=1 (second entry): expect {1: 42, 2: "hi"}
+const e2 = await store.resolveEntry(1, FIXTURE);
 const b2 = store.getBody(FIXTURE, e2.entry.rowid);
 const d = decodeBodyForDisplay(
   b2.resp_body ?? new Uint8Array(0),
@@ -80,8 +80,8 @@ check('decode protobuf field2 == "hi"', f2?.value.type === "string" && f2.value.
 const s = await store.search(FIXTURE, "example", "meta", 10);
 check("search 'example' -> hits", s.length >= 1, `n=${s.length}`);
 
-// 6. curl
-const e1 = await store.resolveEntry(1, FIXTURE);
+// 6. curl for id=0 (first entry)
+const e1 = await store.resolveEntry(0, FIXTURE);
 const b1 = store.getBody(FIXTURE, e1.entry.rowid);
 const curl = toCurl(
   e1.entry.url ?? "",
@@ -91,6 +91,83 @@ const curl = toCurl(
   (b1.req_body_enc as "text" | "binary") ?? "text"
 );
 check("generate curl", curl.startsWith("curl -X GET"), curl.slice(0, 40));
+
+// 6a. startedDateTime parser
+const usAt = (iso: string, extraUs = 0) => Date.parse(iso) * 1000 + extraUs;
+check(
+  "parse Z with 3 fraction digits",
+  parseStartedUs("2026-01-01T00:00:01.123Z") === usAt("2026-01-01T00:00:01.123Z")
+);
+check(
+  "parse 6 fraction digits",
+  parseStartedUs("2026-01-01T00:00:01.123456Z") === usAt("2026-01-01T00:00:01.123Z", 456)
+);
+check(
+  "parse +02:00 offset",
+  parseStartedUs("2026-01-01T01:00:01.000+02:00") === usAt("2025-12-31T23:00:01.000Z")
+);
+check(
+  "parse -05:30 offset",
+  parseStartedUs("2026-01-01T00:00:00-05:30") === usAt("2026-01-01T05:30:00.000Z")
+);
+check("refuse missing value", parseStartedUs(undefined) === null);
+check("refuse invalid date", parseStartedUs("2026-02-31T00:00:00Z") === null);
+check("refuse missing time zone", parseStartedUs("2026-01-01T00:00:00") === null);
+
+async function indexReady(file: string): Promise<void> {
+  const db = store.getDb(file);
+  db.startIndex(true);
+  for (let i = 0; i < 200; i++) {
+    const status = db.getMeta().status;
+    if (status === "ready") return;
+    if (status === "error") throw new Error(`indexing failed: ${file}`);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  throw new Error(`indexing timed out: ${file}`);
+}
+
+// 6b. Safari-style HAR: no _id, entries not in time order
+const SAFARI = path.join(FIXTURE_DIR, "safari-style.har");
+await indexReady(SAFARI);
+const safari = await store.filter({ file: SAFARI });
+check(
+  "safari: IDs follow time order, ties follow file order, no time is last",
+  safari.map((r) => `${r.id}${r.path}`).join(" ") === "0/a 1/b0 2/b 3/b2 4/c 5/none",
+  safari.map((r) => `${r.id}${r.path}`).join(" ")
+);
+check(
+  "safari: one entry without a valid time",
+  store.getDb(SAFARI).getMeta().invalid_started === 1,
+  `n=${store.getDb(SAFARI).getMeta().invalid_started}`
+);
+const sb = await store.resolveEntry(2, SAFARI);
+const sbBody = store.getBody(SAFARI, sb.entry.rowid);
+check(
+  "safari: postData without encoding is text",
+  sbBody.req_body_enc === "text" &&
+    Buffer.from(sbBody.req_body ?? new Uint8Array(0)).toString("utf8") === "hello=world"
+);
+
+// 6c. Proxyman-style HAR: string _id in another order than the time order
+const PROXYMAN = path.join(FIXTURE_DIR, "proxyman-style.har");
+await indexReady(PROXYMAN);
+const proxyman = await store.filter({ file: PROXYMAN });
+check(
+  "proxyman: _id is ignored, IDs follow time order",
+  proxyman.map((r) => `${r.id}${r.path}`).join(" ") === "0/proto 1/first 2/last",
+  proxyman.map((r) => `${r.id}${r.path}`).join(" ")
+);
+const pp = await store.resolveEntry(0, PROXYMAN);
+const ppBody = store.getBody(PROXYMAN, pp.entry.rowid);
+const ppFields: DecodedField[] =
+  decodeBodyForDisplay(ppBody.req_body ?? new Uint8Array(0), "protobuf", {}).fields ?? [];
+const ppF1 = ppFields.find((f) => f.field === 1);
+check(
+  "proxyman: postData with base64 encoding is decoded",
+  ppBody.req_body_enc === "binary" && ppF1?.value.type === "varint" && ppF1.value.value === 42n
+);
+store.forgetFile(SAFARI);
+store.forgetFile(PROXYMAN);
 
 // 7. forgetFile drops the sidecar .har.db
 const forgotten = store.forgetFile(FIXTURE);

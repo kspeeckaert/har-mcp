@@ -74,7 +74,7 @@ function parseHeaders(s: string | null): Array<{ name: string; value: string }> 
 }
 
 const server = new McpServer(
-  { name: "har-mcp", version: "0.2.0" },
+  { name: "har-mcp", version: "0.3.20261212" },
   {
     capabilities: { tools: {} },
     instructions:
@@ -105,6 +105,7 @@ server.tool(
           dbPath: f.dbPath,
           sizeBytes: f.size,
           entryCount: f.entry_count,
+          entriesWithoutTime: f.invalid_started,
           status: f.status,
           indexedAt: f.indexed_at,
         })),
@@ -183,10 +184,10 @@ server.tool(
 
 server.tool(
   "har_get_by_id",
-  "Fetch a full entry (headers + body) from a HAR file by its Reqable ID. Binary bodies are base64; large bodies are previewed unless full:true.",
+  "Fetch a full entry (headers + body) from a HAR file by its entry ID. Binary bodies are base64; large bodies are previewed unless full:true.",
   {
     file: z.string().describe("The .har file path."),
-    id: z.number().describe("Reqable _id of the entry."),
+    id: z.number().describe("Entry ID from har_filter or har_search."),
     part: z.enum(["all", "request", "response", "headers"]).optional(),
     full: z.boolean().optional().describe("Return full body without preview truncation."),
   },
@@ -196,8 +197,7 @@ server.tool(
       const body = store.getBody(file, entry.rowid);
       const p = part ?? "all";
       const out: Record<string, unknown> = {
-        id: entry.rid,
-        uid: entry.uid,
+        id: entry.id,
         file: f.name,
         path: f.path,
         dbPath: f.dbPath,
@@ -207,7 +207,6 @@ server.tool(
         status: entry.status,
         statusText: entry.status_text,
         started: entry.started,
-        app: entry.app,
         respKind: entry.resp_kind,
       };
       if (p === "all" || p === "headers" || p === "request") {
@@ -239,10 +238,10 @@ server.tool(
 
 server.tool(
   "har_generate_curl",
-  "Generate a cURL command for an entry in a HAR file by its Reqable ID.",
+  "Generate a cURL command for an entry in a HAR file by its entry ID.",
   {
     file: z.string().describe("The .har file path."),
-    id: z.number().describe("Reqable _id of the entry."),
+    id: z.number().describe("Entry ID from har_filter or har_search."),
   },
   async ({ file, id }) => {
     try {
@@ -255,7 +254,7 @@ server.tool(
         body.req_body ?? new Uint8Array(0),
         (body.req_body_enc as "text" | "binary") ?? "text"
       );
-      return json({ id: entry.rid, file, curl });
+      return json({ id: entry.id, file, curl });
     } catch (e) {
       return errorJson(e);
     }
@@ -267,7 +266,7 @@ server.tool(
   "Decode an entry body as schema-less protobuf (auto base64/gzip/gRPC). Returns a field tree (text + optional structured). Use path to focus a sub-field, e.g. '1.11'.",
   {
     file: z.string().describe("The .har file path."),
-    id: z.number().describe("Reqable _id of the entry."),
+    id: z.number().describe("Entry ID from har_filter or har_search."),
     target: z.enum(["request", "response"]).optional(),
     path: z.string().optional().describe("Dotted field-number path to focus, e.g. '1.11'."),
     maxDepth: z.number().optional(),
@@ -289,7 +288,7 @@ server.tool(
       });
 
       const out: Record<string, unknown> = {
-        id: entry.rid,
+        id: entry.id,
         file,
         target: isReq ? "request" : "response",
         kind: decoded.kind,
@@ -329,7 +328,7 @@ server.tool(
 
 server.tool(
   "har_diff",
-  "Field-level diff of two decoded protobuf bodies (by Reqable IDs). Useful for comparing a successful UI request vs a constructed one.",
+  "Field-level diff of two decoded protobuf bodies (by entry IDs). Useful for comparing a successful UI request vs a constructed one.",
   {
     file: z.string().describe("The .har file path."),
     idA: z.number(),

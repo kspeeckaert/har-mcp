@@ -14,6 +14,9 @@ import type {
   ResolvedEntry,
 } from "./types";
 
+// Bump when the sidecar schema changes. A sidecar with another version is rebuilt.
+const SCHEMA_VERSION = 1;
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (
   path TEXT PRIMARY KEY,
@@ -21,14 +24,14 @@ CREATE TABLE IF NOT EXISTS meta (
   size INTEGER NOT NULL,
   mtime INTEGER NOT NULL,
   entry_count INTEGER DEFAULT 0,
+  invalid_started INTEGER DEFAULT 0,
   status TEXT DEFAULT 'pending',
   indexed_at INTEGER
 );
 CREATE TABLE IF NOT EXISTS entries (
   rowid INTEGER PRIMARY KEY AUTOINCREMENT,
-  rid INTEGER UNIQUE NOT NULL,
-  uid TEXT,
-  seq INTEGER,
+  id INTEGER,
+  seq INTEGER NOT NULL,
   method TEXT,
   scheme TEXT,
   host TEXT,
@@ -37,7 +40,7 @@ CREATE TABLE IF NOT EXISTS entries (
   status INTEGER,
   status_text TEXT,
   started TEXT,
-  app TEXT,
+  started_us INTEGER,
   req_mime TEXT,
   resp_mime TEXT,
   req_size INTEGER,
@@ -47,7 +50,7 @@ CREATE TABLE IF NOT EXISTS entries (
 CREATE INDEX IF NOT EXISTS idx_entries_host ON entries(host);
 CREATE INDEX IF NOT EXISTS idx_entries_method ON entries(method);
 CREATE INDEX IF NOT EXISTS idx_entries_status ON entries(status);
-CREATE INDEX IF NOT EXISTS idx_entries_rid ON entries(rid);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_entries_id ON entries(id);
 CREATE INDEX IF NOT EXISTS idx_entries_kind ON entries(resp_kind);
 CREATE TABLE IF NOT EXISTS bodies (
   entry_rowid INTEGER PRIMARY KEY REFERENCES entries(rowid) ON DELETE CASCADE,
@@ -105,7 +108,16 @@ export class HarDb {
     fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
     this.db = new Database(this.dbPath, { create: true });
     this.db.exec("PRAGMA foreign_keys=ON;");
+    const { user_version } = this.db.query("PRAGMA user_version").get() as {
+      user_version: number;
+    };
+    if (user_version !== SCHEMA_VERSION) {
+      this.db.exec(
+        "DROP TABLE IF EXISTS entries_fts; DROP TABLE IF EXISTS bodies; DROP TABLE IF EXISTS entries; DROP TABLE IF EXISTS meta;"
+      );
+    }
     this.db.exec(SCHEMA);
+    this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
 
     try {
       this.db.exec(
@@ -134,6 +146,7 @@ export class HarDb {
         size: row.size,
         mtime: row.mtime,
         entry_count: row.entry_count,
+        invalid_started: row.invalid_started ?? 0,
         status: row.status,
         indexed_at: row.indexed_at,
       };
@@ -148,6 +161,7 @@ export class HarDb {
         size: null,
         mtime: null,
         entry_count: 0,
+        invalid_started: 0,
         status: "missing",
         indexed_at: null,
       };
@@ -161,6 +175,7 @@ export class HarDb {
       size: st.size,
       mtime: Math.floor(st.mtimeMs),
       entry_count: 0,
+      invalid_started: 0,
       status: "unindexed",
       indexed_at: null,
     };
@@ -228,9 +243,9 @@ export class HarDb {
 
     const insertEntry = this.db.query(
       `INSERT INTO entries
-        (rid, uid, seq, method, scheme, host, path, url, status, status_text,
-         started, app, req_mime, resp_mime, req_size, resp_size, resp_kind)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+        (seq, method, scheme, host, path, url, status, status_text,
+         started, started_us, req_mime, resp_mime, req_size, resp_size, resp_kind)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
     );
     const insertBody = this.db.query(
       `INSERT INTO bodies
@@ -244,6 +259,7 @@ export class HarDb {
       : null;
 
     let count = 0;
+    let invalidStarted = 0;
     let seq = 0;
     try {
       this.clearEntries();
@@ -257,9 +273,8 @@ export class HarDb {
 
       for await (const chunk of stream as AsyncIterable<{ value: any }>) {
         const e = normalizeEntry(chunk.value, seq++);
+        if (e.started_us === null) invalidStarted++;
         const info = insertEntry.run(
-          e.rid,
-          e.uid,
           e.seq,
           e.method,
           e.scheme,
@@ -269,7 +284,7 @@ export class HarDb {
           e.status,
           e.status_text,
           e.started,
-          e.app,
+          e.started_us,
           e.req_mime,
           e.resp_mime,
           e.req_size,
@@ -295,6 +310,18 @@ export class HarDb {
         }
         count++;
       }
+
+      // Entry ID: position after a sort by startedDateTime. Entries without a
+      // valid time go last. Equal times keep their order in the file.
+      this.db.exec(`
+        UPDATE entries SET id = o.rn
+        FROM (
+          SELECT rowid AS r,
+                 ROW_NUMBER() OVER (ORDER BY started_us IS NULL, started_us, seq) - 1 AS rn
+          FROM entries
+        ) AS o
+        WHERE o.r = entries.rowid;
+      `);
       this.db.exec("COMMIT");
     } catch (err) {
       try {
@@ -309,9 +336,16 @@ export class HarDb {
     const currentSt = fs.statSync(this.harPath);
     this.db
       .query(
-        `UPDATE meta SET status='ready', entry_count=?, indexed_at=?, size=?, mtime=? WHERE path=?`
+        `UPDATE meta SET status='ready', entry_count=?, invalid_started=?, indexed_at=?, size=?, mtime=? WHERE path=?`
       )
-      .run(count, Date.now(), currentSt.size, Math.floor(currentSt.mtimeMs), this.harPath);
+      .run(
+        count,
+        invalidStarted,
+        Date.now(),
+        currentSt.size,
+        Math.floor(currentSt.mtimeMs),
+        this.harPath
+      );
 
     return {
       name,
@@ -365,18 +399,17 @@ export class HarDb {
     }
 
     const sql = `
-      SELECT rowid, rid, uid, seq, method, host, path, status, resp_size, resp_kind, resp_mime
+      SELECT rowid, id, seq, method, host, path, status, resp_size, resp_kind, resp_mime
       FROM entries
       ${where.length ? "WHERE " + where.join(" AND ") : ""}
-      ORDER BY seq
+      ORDER BY id
       LIMIT ? OFFSET ?`;
     args.push(params.limit ?? defaultLimit, params.offset ?? 0);
 
     const rows = this.db.query(sql).all(...args) as any[];
     const fileName = path.basename(this.harPath);
     return rows.map((r) => ({
-      id: r.rid,
-      uid: r.uid,
+      id: r.id,
       file: fileName,
       seq: r.seq,
       method: r.method,
@@ -389,12 +422,12 @@ export class HarDb {
     }));
   }
 
-  getEntry(rid: number): EntryRow {
+  getEntry(id: number): EntryRow {
     const entry = this.db
-      .query(`SELECT * FROM entries WHERE rid=?`)
-      .get(rid) as EntryRow | undefined;
+      .query(`SELECT * FROM entries WHERE id=?`)
+      .get(id) as EntryRow | undefined;
     if (!entry) {
-      throw new Error(`No entry with id=${rid} in ${path.basename(this.harPath)}`);
+      throw new Error(`No entry with id=${id} in ${path.basename(this.harPath)}`);
     }
     return entry;
   }
@@ -456,15 +489,14 @@ export class HarDb {
     const placeholders = ids.map(() => "?").join(",");
     const rows = this.db
       .query(
-        `SELECT rid, uid, seq, method, host, path, status, resp_size, resp_kind, resp_mime
+        `SELECT id, seq, method, host, path, status, resp_size, resp_kind, resp_mime
          FROM entries
-         WHERE rowid IN (${placeholders}) ORDER BY seq`
+         WHERE rowid IN (${placeholders}) ORDER BY id`
       )
       .all(...ids) as any[];
     const fileName = path.basename(this.harPath);
     return rows.map((r) => ({
-      id: r.rid,
-      uid: r.uid,
+      id: r.id,
       file: fileName,
       seq: r.seq,
       method: r.method,
@@ -561,9 +593,9 @@ export class Store {
     return db.filter(params, this.config.filterLimit);
   }
 
-  async resolveEntry(rid: number, file: string): Promise<ResolvedEntry> {
+  async resolveEntry(id: number, file: string): Promise<ResolvedEntry> {
     const db = this.readyDb(file);
-    const entry = db.getEntry(rid);
+    const entry = db.getEntry(id);
     const fileRow = db.getMeta();
     return { entry, file: fileRow };
   }

@@ -5,14 +5,14 @@ export interface HarFileRow {
   size: number | null;
   mtime: number | null;
   entry_count: number;
+  invalid_started: number;
   status: string;
   indexed_at: number | null;
 }
 
 export interface EntryRow {
   rowid: number;
-  rid: number | null;
-  uid: string | null;
+  id: number;
   seq: number;
   method: string | null;
   scheme: string | null;
@@ -22,7 +22,7 @@ export interface EntryRow {
   status: number | null;
   status_text: string | null;
   started: string | null;
-  app: string | null;
+  started_us: number | null;
   req_mime: string | null;
   resp_mime: string | null;
   req_size: number | null;
@@ -31,8 +31,7 @@ export interface EntryRow {
 }
 
 export interface EntrySummary {
-  id: number | null;
-  uid: string | null;
+  id: number;
   file: string;
   seq: number;
   method: string | null;
@@ -87,8 +86,6 @@ export interface DecodedBody {
 }
 
 export interface NormalizedEntry {
-  rid: number | null;
-  uid: string | null;
   seq: number;
   method: string | null;
   scheme: string | null;
@@ -98,7 +95,7 @@ export interface NormalizedEntry {
   status: number | null;
   status_text: string | null;
   started: string | null;
-  app: string | null;
+  started_us: number | null;
   req_mime: string | null;
   resp_mime: string | null;
   req_size: number;
