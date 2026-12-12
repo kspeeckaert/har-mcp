@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { encodeGeneric } from "@blackwell-systems/gcf";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
@@ -19,10 +20,23 @@ function replacer(_key: string, value: any) {
   return value;
 }
 
+/** Compact JSON (no indentation) keeps tool results small in the agent's context. */
 function json(result: unknown, isError = false) {
   return {
-    content: [{ type: "text" as const, text: JSON.stringify(result, replacer, 2) }],
+    content: [{ type: "text" as const, text: JSON.stringify(result, replacer) }],
     isError,
+  };
+}
+
+/**
+ * Result of a list tool. With HAR_OUTPUT_FORMAT=gcf, the rows are written as a GCF table:
+ * one header line with the field names and one line for each row.
+ */
+function list(result: Record<string, unknown>) {
+  if (config.outputFormat !== "gcf") return json(result);
+  return {
+    content: [{ type: "text" as const, text: encodeGeneric(result) }],
+    isError: false,
   };
 }
 
@@ -84,7 +98,7 @@ const revealArg = z
   );
 
 const server = new McpServer(
-  { name: "har-mcp", version: "0.8.20261212" },
+  { name: "har-mcp", version: "0.9.20261212" },
   {
     capabilities: { tools: {} },
     instructions:
@@ -172,7 +186,7 @@ server.registerTool(
   async ({ handle, ...params }) => {
     try {
       const rows = store.filter(handle, params);
-      return json({ count: rows.length, entries: rows });
+      return list({ count: rows.length, entries: rows });
     } catch (e) {
       return errorJson(e);
     }
@@ -194,7 +208,7 @@ server.registerTool(
   async ({ handle, query, scope, limit }) => {
     try {
       const rows = store.search(handle, query, scope ?? "meta", limit ?? config.filterLimit);
-      return json({ count: rows.length, entries: rows });
+      return list({ count: rows.length, entries: rows });
     } catch (e) {
       return errorJson(e);
     }
@@ -240,7 +254,7 @@ server.registerTool(
       if (method) all = all.filter((e) => e.method === method.toUpperCase());
       const start = offset ?? 0;
       const rows = all.slice(start, start + (limit ?? 100));
-      return json({ total: all.length, count: rows.length, offset: start, endpoints: rows });
+      return list({ total: all.length, count: rows.length, offset: start, endpoints: rows });
     } catch (e) {
       return errorJson(e);
     }

@@ -11,7 +11,8 @@
       //   "HAR_PREVIEW_BYTES": "8192",
       //   "HAR_DECODE_MAX_DEPTH": "12",
       //   "HAR_FILTER_LIMIT": "100",
-      //   "HAR_REDACT_HEADERS": "authorization,proxy-authorization,cookie,set-cookie,x-api-key,x-auth-token"
+      //   "HAR_REDACT_HEADERS": "authorization,proxy-authorization,cookie,set-cookie,x-api-key,x-auth-token",
+      //   "HAR_OUTPUT_FORMAT": "json"
       // }
     }
   }

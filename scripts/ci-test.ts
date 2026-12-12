@@ -123,6 +123,17 @@ check("empty HAR_REDACT_HEADERS masks nothing", loadConfig([]).redactHeaders.siz
 if (saved === undefined) delete process.env.HAR_REDACT_HEADERS;
 else process.env.HAR_REDACT_HEADERS = saved;
 
+// 2b. output format setting
+const savedFormat = process.env.HAR_OUTPUT_FORMAT;
+delete process.env.HAR_OUTPUT_FORMAT;
+check("output format defaults to json", loadConfig([]).outputFormat === "json");
+process.env.HAR_OUTPUT_FORMAT = " GCF ";
+check("HAR_OUTPUT_FORMAT=gcf", loadConfig([]).outputFormat === "gcf");
+process.env.HAR_OUTPUT_FORMAT = "yaml";
+check("unknown output format falls back to json", loadConfig([]).outputFormat === "json");
+if (savedFormat === undefined) delete process.env.HAR_OUTPUT_FORMAT;
+else process.env.HAR_OUTPUT_FORMAT = savedFormat;
+
 // 3. close handles
 check("close first handle keeps the file", store.close(h1).freed === false);
 check("other handle still works", store.filter(h2, {}).length === 2);

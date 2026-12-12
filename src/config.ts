@@ -4,6 +4,19 @@ export interface Config {
   filterLimit: number;
   /** Lower-case names of the headers whose values are masked unless reveal is true. */
   redactHeaders: Set<string>;
+  /** Format of the list tools (har_filter, har_search, har_endpoints). */
+  outputFormat: OutputFormat;
+}
+
+export type OutputFormat = "json" | "gcf";
+
+/** "json" (default) or "gcf". An unknown value gives a warning on stderr and "json". */
+function outputFormatEnv(v: string | undefined): OutputFormat {
+  const s = (v ?? "").trim().toLowerCase();
+  if (s === "" || s === "json") return "json";
+  if (s === "gcf") return "gcf";
+  console.error(`har-mcp: unknown HAR_OUTPUT_FORMAT "${v}", using "json".`);
+  return "json";
 }
 
 export const DEFAULT_REDACT_HEADERS = [
@@ -46,5 +59,6 @@ export function loadConfig(argv: string[] = process.argv.slice(2)): Config {
     decodeMaxDepth: intEnv(env.HAR_DECODE_MAX_DEPTH, 12),
     filterLimit: intEnv(env.HAR_FILTER_LIMIT, 100),
     redactHeaders: headerListEnv(env.HAR_REDACT_HEADERS, DEFAULT_REDACT_HEADERS),
+    outputFormat: outputFormatEnv(env.HAR_OUTPUT_FORMAT),
   };
 }

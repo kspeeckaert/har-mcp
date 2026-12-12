@@ -10,6 +10,7 @@ This fork reads HAR 1.2 files from any capture tool, keeps the index in memory, 
 
 - The server streams the HAR file into an in-memory SQLite database. It does not load the whole file as one JSON document.
 - Lists and searches return compact rows with entry IDs. They never return bodies.
+- Results are compact JSON. As an option, the list tools return GCF tables, which use about 40% fewer tokens for long lists.
 - A large body returns a preview of 8 KB by default. The agent can ask for the full body.
 - The server decodes protobuf and gRPC bodies without a `.proto` file.
 - Summary and endpoint tools give an overview of a capture in one call.
@@ -127,6 +128,27 @@ To see the real values, set the argument `reveal` to `true`. A masked cURL comma
 | `HAR_DECODE_MAX_DEPTH` | Maximum nesting depth for protobuf decoding | `12` |
 | `HAR_FILTER_LIMIT` | Default number of rows for `har_filter` and `har_search` | `100` |
 | `HAR_REDACT_HEADERS` | Comma-separated names of the headers to mask. If the variable is not set, the server uses the default list. If it is empty, the server masks nothing. | See [Secret headers](#secret-headers) |
+| `HAR_OUTPUT_FORMAT` | Format of `har_filter`, `har_search` and `har_endpoints`: `json` or `gcf`. See [Output format](#output-format). | `json` |
+
+## Output format
+
+All tools return compact JSON, without indentation.
+
+If you set `HAR_OUTPUT_FORMAT` to `gcf`, the list tools `har_filter`, `har_search` and `har_endpoints` return [GCF](https://github.com/blackwell-systems/gcf-typescript) text. GCF writes a list of rows as one header line with the field names and one line for each row, with `|` between the values. The other tools stay JSON.
+
+```
+GCF profile=generic
+count=2
+## entries [2]{id,seq,method,host,path,status,respSize,respKind,respMime}
+0|0|GET|api.example.com|/foo?q=1|200|17|json|application/json
+1|1|POST|api.example.com|/bar|200|6|protobuf|application/protobuf
+```
+
+On a list of 100 rows from `har_filter`, GCF used about 40% fewer tokens than compact JSON. On short results, the two formats are about the same size.
+
+The server uses only the GCF encoding for single results. It does not use the GCF session or delta features, because these need state for each client.
+
+If mcpproxy also compacts the JSON results of servers, keep `HAR_OUTPUT_FORMAT` at `json`. mcpproxy cannot change GCF text.
 
 ## How it works
 

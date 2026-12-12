@@ -5,6 +5,7 @@
     "": {
       "name": "har-mcp",
       "dependencies": {
+        "@blackwell-systems/gcf": "^2.6.1",
         "@modelcontextprotocol/server": "^2.5.0",
         "stream-json": "^3.9.0",
         "zod": "^4.6.7",
@@ -17,6 +18,8 @@
     },
   },
   "packages": {
+    "@blackwell-systems/gcf": ["@blackwell-systems/gcf@2.6.1", "", { "bin": { "gcf": "dist/cli.js" } }, "sha512-Yxa26qsRbno3s9wCIF8ka8Kpdm5/Pc0kkGC2NFxhR4ghFD9sqZN6DufgsA87YeGr1zhEZn5xIpYq4whk/wcnxQ=="],
+
     "@modelcontextprotocol/client": ["@modelcontextprotocol/client@2.5.0", "", { "dependencies": { "@modelcontextprotocol/core": "2.5.0", "@opentelemetry/api": "~1.9.0", "cross-spawn": "^7.0.5", "eventsource": "^3.0.2", "eventsource-parser": "^3.0.8", "jose": "^6.1.3", "pkce-challenge": "^5.0.0", "zod": "^4.2.0" } }, "sha512-timRBD/kfCcYsLoo8IVonaNJmMx5HHBe74gpdCqShZwykkW9XyhUXbvO6M6Fq1KYrs3bOnJ8VKw36hji8lSscQ=="],
 
     "@modelcontextprotocol/core": ["@modelcontextprotocol/core@2.5.0", "", { "dependencies": { "zod": "^4.2.0" } }, "sha512-rnEcZtyZm/TLb0jmeeHpq4vRGFqUWjwx/6Jrlp3Bd41xAIDD6V27h8E+551bI6NjRIBybN74dUA5rWdKlKeD4A=="],

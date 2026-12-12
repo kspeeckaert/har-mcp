@@ -107,12 +107,49 @@ check("har_decode_body decodes protobuf", decoded.data.kind === "protobuf");
 const bad = await call("har_filter", { handle, limit: "x" });
 check("invalid arguments give an error", bad.isError === true);
 
+const raw: any = await client.callTool({ name: "har_status", arguments: { handle } });
+check("JSON output is compact", !String(raw.content?.[0]?.text).includes("\n"));
+
 const closed = await call("har_close", { handle });
 check("har_close frees the file", closed.data.freed === true);
 
 const after = await call("har_status", { handle });
 check("closed handle is unknown", after.isError === true && /Unknown handle/.test(after.data.error));
 
-console.log(`\n==== MCP SMOKE RESULT: ${pass} passed, ${fail} failed ====`);
 await client.close();
+
+// Second server with HAR_OUTPUT_FORMAT=gcf: list tools return GCF tables.
+const env: Record<string, string> = {};
+for (const [k, v] of Object.entries(process.env)) if (typeof v === "string") env[k] = v;
+const gcfClient = new Client({ name: "mcp-smoke-gcf", version: "0.0.0" });
+await gcfClient.connect(
+  new StdioClientTransport({
+    command: "bun",
+    args: ["run", "src/index.ts"],
+    cwd: ROOT,
+    env: { ...env, HAR_OUTPUT_FORMAT: "gcf" },
+  })
+);
+const text = async (name: string, args: Record<string, unknown>) => {
+  const r: any = await gcfClient.callTool({ name, arguments: args });
+  return String(r.content?.[0]?.text ?? "");
+};
+const gHandle = JSON.parse(await text("har_open", { path: FIXTURE })).handle;
+for (let i = 0; i < 200; i++) {
+  if (JSON.parse(await text("har_status", { handle: gHandle })).status !== "creating") break;
+  await new Promise((r) => setTimeout(r, 10));
+}
+const gFilter = await text("har_filter", { handle: gHandle });
+check(
+  "gcf: har_filter returns a GCF table",
+  gFilter.startsWith("GCF profile=generic") && gFilter.includes("## entries [2]{id,"),
+  gFilter.split("\n").slice(0, 3).join(" / ")
+);
+const gEndpoints = await text("har_endpoints", { handle: gHandle });
+check("gcf: har_endpoints returns a GCF table", gEndpoints.includes("## endpoints [2]{"));
+const gSummary = await text("har_summary", { handle: gHandle });
+check("gcf: other tools stay JSON", JSON.parse(gSummary).entryCount === 2);
+await gcfClient.close();
+
+console.log(`\n==== MCP SMOKE RESULT: ${pass} passed, ${fail} failed ====`);
 process.exit(fail === 0 ? 0 : 1);
