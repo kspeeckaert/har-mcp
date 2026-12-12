@@ -6,6 +6,7 @@ import path from "node:path";
 import { loadConfig } from "../src/config";
 import { parseStartedUs, toCurl } from "../src/har";
 import { decodeBodyForDisplay } from "../src/protobuf";
+import { maskValue, redactHeaders } from "../src/redact";
 import { Store, UnknownHandleError } from "../src/store";
 import type { DecodedField } from "../src/types";
 
@@ -94,6 +95,32 @@ const curl = toCurl(
   (b0.req_body_enc as "text" | "binary") ?? "text"
 );
 check("generate curl", curl.startsWith("curl -X GET"), curl.slice(0, 40));
+
+// 2a. header redaction
+check("mask long value", maskValue("Bearer abcdefghijklmnopqrstuvwxyz") === "Bearer… (33 chars)");
+check("mask short value completely", maskValue("sid=1") === "… (5 chars)");
+const saved = process.env.HAR_REDACT_HEADERS;
+delete process.env.HAR_REDACT_HEADERS;
+const names = loadConfig([]).redactHeaders;
+const redacted = redactHeaders(JSON.parse(b0.req_headers ?? "[]"), names);
+check(
+  "redact masks Authorization and Cookie, keeps others",
+  redacted.find((h) => h.name === "Authorization")?.value === "Bearer… (33 chars)" &&
+    redacted.find((h) => h.name === "Cookie")?.value === "… (5 chars)" &&
+    redacted.find((h) => h.name === "accept")?.value === "application/json"
+);
+check(
+  "redact masks Set-Cookie in responses",
+  redactHeaders(JSON.parse(b0.resp_headers ?? "[]"), names).find((h) => h.name === "Set-Cookie")
+    ?.value === "sessio… (42 chars)"
+);
+process.env.HAR_REDACT_HEADERS = " X-Custom , authorization ";
+const custom = loadConfig([]).redactHeaders;
+check("HAR_REDACT_HEADERS replaces the list", custom.has("x-custom") && custom.has("authorization") && !custom.has("cookie"));
+process.env.HAR_REDACT_HEADERS = "";
+check("empty HAR_REDACT_HEADERS masks nothing", loadConfig([]).redactHeaders.size === 0);
+if (saved === undefined) delete process.env.HAR_REDACT_HEADERS;
+else process.env.HAR_REDACT_HEADERS = saved;
 
 // 3. close handles
 check("close first handle keeps the file", store.close(h1).freed === false);

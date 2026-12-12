@@ -1,6 +1,6 @@
 {
   "name": "har-mcp",
-  "version": "0.5.20261212",
+  "version": "0.6.20261212",
   "description": "MCP server for analyzing large HAR files with schema-less protobuf/gRPC decoding",
   "type": "module",
   "license": "MIT",

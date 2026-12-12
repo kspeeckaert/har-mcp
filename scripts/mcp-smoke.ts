@@ -68,10 +68,23 @@ const searched = await call("har_search", { handle, query: "example" });
 check("har_search finds entries", searched.data.count >= 1);
 
 const got = await call("har_get", { handle, id: 0, part: "headers" });
+const auth = (h: any) => h.data.request?.headers?.find((x: any) => x.name === "Authorization")?.value;
 check("har_get returns headers", Array.isArray(got.data.request?.headers));
+check("har_get masks Authorization by default", auth(got) === "Bearer… (33 chars)", auth(got));
+const revealed = await call("har_get", { handle, id: 0, part: "headers", reveal: true });
+check("har_get reveal:true shows the value", auth(revealed) === "Bearer abcdefghijklmnopqrstuvwxyz");
 
 const curl = await call("har_generate_curl", { handle, id: 0 });
 check("har_generate_curl", String(curl.data.curl).startsWith("curl -X GET"));
+check(
+  "har_generate_curl masks by default and says so",
+  !String(curl.data.curl).includes("abcdefghijklmnop") && typeof curl.data.note === "string"
+);
+const curlRevealed = await call("har_generate_curl", { handle, id: 0, reveal: true });
+check(
+  "har_generate_curl reveal:true gives the real header",
+  String(curlRevealed.data.curl).includes("Bearer abcdefghijklmnopqrstuvwxyz") && !curlRevealed.data.note
+);
 
 const decoded = await call("har_decode_body", { handle, id: 1 });
 check("har_decode_body decodes protobuf", decoded.data.kind === "protobuf");

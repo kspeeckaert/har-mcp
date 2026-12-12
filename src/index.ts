@@ -5,6 +5,7 @@ import { z } from "zod";
 import { loadConfig } from "./config";
 import { classifyKind, toCurl } from "./har";
 import { decodeBodyForDisplay, renderFields, selectPath } from "./protobuf";
+import { hasRedactable, redactHeaders } from "./redact";
 import { IndexingError, Store } from "./store";
 import type { DecodedField } from "./types";
 
@@ -66,11 +67,23 @@ function parseHeaders(s: string | null): Array<{ name: string; value: string }> 
   }
 }
 
+/** Headers of an entry, with secret values masked unless reveal is true. */
+function headersOut(s: string | null, reveal: boolean): Array<{ name: string; value: string }> {
+  const headers = parseHeaders(s);
+  return reveal ? headers : redactHeaders(headers, config.redactHeaders);
+}
+
 const handleArg = z.string().describe("Handle from har_open.");
 const idArg = z.number().describe("Entry ID from har_filter or har_search.");
+const revealArg = z
+  .boolean()
+  .optional()
+  .describe(
+    "Show secret header values (Authorization, Cookie and similar) unmasked. Default false."
+  );
 
 const server = new McpServer(
-  { name: "har-mcp", version: "0.5.20261212" },
+  { name: "har-mcp", version: "0.6.20261212" },
   {
     capabilities: { tools: {} },
     instructions:
@@ -190,15 +203,16 @@ server.registerTool(
   "har_get",
   {
     description:
-      "Headers and body of one entry. Binary bodies are base64. Large bodies are previewed unless full:true.",
+      "Headers and body of one entry. Binary bodies are base64. Large bodies are previewed unless full:true. Secret header values are masked unless reveal:true.",
     inputSchema: z.object({
       handle: handleArg,
       id: idArg,
       part: z.enum(["all", "request", "response", "headers"]).optional(),
       full: z.boolean().optional().describe("Return full body without preview truncation."),
+      reveal: revealArg,
     }),
   },
-  async ({ handle, id, part, full }) => {
+  async ({ handle, id, part, full, reveal }) => {
     try {
       const db = store.ready(handle);
       const entry = db.getEntry(id);
@@ -216,7 +230,7 @@ server.registerTool(
       };
       if (p === "all" || p === "headers" || p === "request") {
         out.request = {
-          headers: parseHeaders(body.req_headers),
+          headers: headersOut(body.req_headers, reveal ?? false),
           mime: entry.req_mime,
           body:
             p === "headers"
@@ -226,7 +240,7 @@ server.registerTool(
       }
       if (p === "all" || p === "headers" || p === "response") {
         out.response = {
-          headers: parseHeaders(body.resp_headers),
+          headers: headersOut(body.resp_headers, reveal ?? false),
           mime: entry.resp_mime,
           body:
             p === "headers"
@@ -244,22 +258,31 @@ server.registerTool(
 server.registerTool(
   "har_generate_curl",
   {
-    description: "Generate a cURL command for one entry.",
-    inputSchema: z.object({ handle: handleArg, id: idArg }),
+    description:
+      "Generate a cURL command for one entry. Secret header values are masked unless reveal:true; a masked command does not run as is.",
+    inputSchema: z.object({ handle: handleArg, id: idArg, reveal: revealArg }),
   },
-  async ({ handle, id }) => {
+  async ({ handle, id, reveal }) => {
     try {
       const db = store.ready(handle);
       const entry = db.getEntry(id);
       const body = db.getBody(entry.rowid);
+      const headers = parseHeaders(body.req_headers);
+      const masked = !reveal && hasRedactable(headers, config.redactHeaders);
       const curl = toCurl(
         entry.url ?? "",
         entry.method,
-        parseHeaders(body.req_headers),
+        masked ? redactHeaders(headers, config.redactHeaders) : headers,
         body.req_body ?? new Uint8Array(0),
         (body.req_body_enc as "text" | "binary") ?? "text"
       );
-      return json({ id: entry.id, curl });
+      return json({
+        id: entry.id,
+        curl,
+        ...(masked
+          ? { note: "Secret header values are masked. Use reveal:true for a command that runs." }
+          : {}),
+      });
     } catch (e) {
       return errorJson(e);
     }
