@@ -170,7 +170,7 @@ export function toCurl(
     if (bodyEnc === "text") {
       lines.push(`  --data ${shellQuote(Buffer.from(body).toString("utf8"))}`);
     } else {
-      lines.push(`  # binary request body: ${body.length} bytes (omitted; decode via har_get_by_id)`);
+      lines.push(`  # binary request body: ${body.length} bytes (omitted; read it with har_get or har_decode_body)`);
     }
   }
   return lines.join(" \\\n");

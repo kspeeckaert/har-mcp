@@ -27,6 +27,9 @@ jobs:
       - name: Test (synthetic fixture)
         run: bun run test:ci
 
+      - name: Test (MCP over stdio)
+        run: bun run smoke:mcp
+
       - name: Compile to JS (bundle)
         run: bun build src/index.ts --target bun --outdir dist --minify
 

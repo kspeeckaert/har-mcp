@@ -1,6 +1,5 @@
 // Sample opencode MCP registration for har-mcp.
-// No directory to configure — point at HAR files by path via the tools
-// (har_index { target: "/path/to/file-or-dir" }, or pass a path to any tool's `file`).
+// The agent opens HAR files by path with har_open { "path": "/path/to/file.har" }.
 {
   "mcp": {
     "har": {
@@ -9,9 +8,10 @@
       "enabled": true
       // optional:
       // "environment": {
-      //   "HAR_DB_PATH": "/absolute/path/to/index.db",
       //   "HAR_PREVIEW_BYTES": "8192",
-      //   "HAR_DECODE_MAX_DEPTH": "12"
+      //   "HAR_DECODE_MAX_DEPTH": "12",
+      //   "HAR_FILTER_LIMIT": "100",
+      //   "HAR_REDACT_HEADERS": "authorization,proxy-authorization,cookie,set-cookie,x-api-key,x-auth-token"
       // }
     }
   }

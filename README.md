@@ -1,78 +1,38 @@
 # har-mcp
 
-English | [简体中文](README.zh-CN.md)
+har-mcp is an MCP server that reads large HAR files and returns small, targeted results to an AI agent. A HAR file is the HTTP Archive format that browsers and proxies export. The agent asks for an overview, a filtered list or one entry, and the full file never enters its context.
 
-An MCP server for analyzing **large HAR files** with **schema-less protobuf / gRPC decoding**, built for reverse-engineering and traffic research workflows.
+This repository is a fork of [yynag/har-mcp](https://github.com/yynag/har-mcp) by its original author.
 
-It turns huge, opaque HAR captures (full of binary protobuf bodies) into targeted, structured queries — so your AI agent no longer has to "drop out to Python" to decode a single field.
+This fork reads HAR 1.2 files from any capture tool, keeps the index in memory, and masks secret headers by default.
 
-## Why
+## Features
 
-Capture tools (Reqable, Charles, mitmproxy, …) export HAR. For apps that speak protobuf/gRPC (Google Play, gRPC services, …) those HAR files are large and their bodies are opaque binary. Existing options either truncate big bodies or force you into manual side-scripts.
+- The server streams the HAR file into an in-memory SQLite database. It does not load the whole file as one JSON document.
+- Lists and searches return compact rows with entry IDs. They never return bodies.
+- A large body returns a preview of 8 KB by default. The agent can ask for the full body.
+- The server decodes protobuf and gRPC bodies without a `.proto` file.
+- Summary and endpoint tools give an overview of a capture in one call.
+- The values of `Authorization`, `Cookie` and other secret headers are masked unless the agent asks for them.
 
-`har-mcp` is different:
+## Requirements
 
-- **No silent truncation.** Bodies are stored in full. Large bodies return a sized preview by default and the whole payload on demand (`full:true`) or via structured decoding.
-- **Schema-less protobuf decoding.** Bodies are decoded without any `.proto` — field numbers, wire types, nested messages, strings, bytes — so you can inspect obfuscated/proprietary protocols immediately.
-- **Any path, no lock-in.** Every tool accepts an arbitrary `.har` path (or a registered name). No fixed working directory to configure.
-- **Sidecar Database (<name>.har.db).** Each `data.har` gets an isolated companion SQLite file `data.har.db` in the same directory, making it straightforward for developers to inspect, query, or delete per-file databases.
-- **Scales to 100 MB+ HAR.** Streaming index build + companion SQLite schema (slim metadata table vs. isolated body blobs) keep listing/filtering instant and memory flat.
-- **ID-addressed, Reqable-friendly.** Entries are addressed by Reqable's own `_id` / `_uid`, mirroring the official Reqable MCP's `filter → id → operate-by-id` pattern.
+- Bun 1.4.5 or later. The server uses the built-in `bun:sqlite` module, so it has no native dependencies.
+- HAR files with `log.version` `"1.2"`.
 
-## Getting started
+## Installation
 
-### 1. Install Bun
+1. Install Bun from [bun.com](https://bun.com).
+2. Clone the repository: `git clone https://github.com/kspeeckaert/har-mcp.git`.
+3. In the folder `har-mcp`, run `bun install`.
 
-har-mcp runs on [Bun](https://bun.sh) (it uses the built-in `bun:sqlite`, so there are no native dependencies to compile).
+The CI workflow also builds a single file, `dist/index.js`, and attaches it to each release on a `v*` tag. To use that file, download it from the Releases page and run it with `bun /path/to/index.js`.
 
-```bash
-# macOS / Linux
-curl -fsSL https://bun.sh/install | bash
-# Windows (PowerShell)
-powershell -c "irm bun.sh/install.ps1 | iex"
-```
+## MCP client configuration
 
-Verify with `bun --version` (requires ≥ 1.1).
+The server uses the stdio transport. Use an absolute path to `src/index.ts`.
 
-### 2. Get har-mcp
-
-Pick one:
-
-- **From source** (recommended):
-
-  ```bash
-  git clone https://github.com/yynag/har-mcp.git
-  cd har-mcp
-  bun install
-  ```
-
-- **Compiled JS from Releases**: download `index.js` from the [latest release](https://github.com/yynag/har-mcp/releases) — built by CI with all dependencies bundled, so you only need Bun to run it (`bun /path/to/index.js`).
-
-### 3. Configure your MCP client
-
-No directory to configure — you point at HAR files **by path** through the tools (see step 4).
-
-**opencode** (`opencode.jsonc`):
-
-```jsonc
-"har": {
-  "type": "local",
-  "command": ["bun", "run", "/absolute/path/to/har-mcp/src/index.ts"],
-  "enabled": true
-}
-```
-
-Using the compiled release JS instead of source:
-
-```jsonc
-"har": {
-  "type": "local",
-  "command": ["bun", "/absolute/path/to/index.js"],
-  "enabled": true
-}
-```
-
-**Claude Desktop / Cursor / any stdio client** (`claude_desktop_config.json` / `mcp.json`):
+For Claude Desktop, Cursor and most other clients (`claude_desktop_config.json` or `mcp.json`):
 
 ```json
 {
@@ -85,86 +45,129 @@ Using the compiled release JS instead of source:
 }
 ```
 
-### 4. Load HARs and go
+For opencode (`opencode.jsonc`), see [examples/opencode.jsonc](examples/opencode.jsonc).
 
-Load a single file or a whole directory, then query by ID:
+If you run the server behind mcpproxy, all clients of mcpproxy share one server process. They also share the loaded files.
 
-```
-har_index { "target": "/path/to/captures" }     # starts background creation
-har_files { "dir": "/path/to/captures" }        # poll until status is "ready"
-har_filter { "keyword": "acquire" }              # -> IDs, after ready
-har_decode_body { "id": 254, "target": "request" }
-```
+## How to use
 
-Most tools' `file` parameter also accepts an arbitrary `.har` path directly — it starts indexing on demand; while indexing, the tool returns `status: "creating"`.
+1. Call `har_open` with the path of a `.har` file. You get a handle. The server indexes the file in the background.
+2. Call `har_status` with the handle until the status is `ready`.
+3. Call `har_summary` and `har_endpoints` for an overview.
+4. Call `har_filter` or `har_search` to find entry IDs.
+5. Call `har_get`, `har_body_shape`, `har_decode_body` or `har_generate_curl` with an entry ID.
+6. When you no longer need the file, call `har_close` with the handle.
 
-## Loading & cleanup
-
-- **Sidecar Database**: Opening or indexing `path/to/data.har` automatically creates and maintains `path/to/data.har.db` right next to the HAR file.
-- **Background creation**: `har_index` starts creation and returns immediately. Use `har_files` to observe the status; query tools return `status: "creating"` until the database is ready.
-- **Auto-check & reuse**: Companion `.har.db` files check `size` and `mtime` to reuse indexes without re-parsing when the file hasn't changed.
-- **Manual cleanup**: `har_forget { file }` deletes the companion `data.har.db` file (or delete it directly). The HAR file itself is never touched.
-
-## Configuration
-
-| Variable / flag | Description | Default |
-|---|---|---|
-| `HAR_PREVIEW_BYTES` | Body preview size before truncation notice | `8192` |
-| `HAR_DECODE_MAX_DEPTH` | Protobuf recursion depth | `12` |
-| `HAR_FILTER_LIMIT` | Default result limit | `100` |
+[examples/workflow.md](examples/workflow.md) shows a session with example output.
 
 ## Tools
 
-| Tool | Description |
-|---|---|
-| `har_files` | List `*.har` files and their companion `.har.db` index status in a directory. |
-| `har_index` | Start background creation of companion `.har.db` indexes for a file or a directory. |
-| `har_forget` | Delete the companion `.har.db` database for a HAR file. |
-| `har_filter` | Filter entries in a HAR file → return compact rows with IDs (no bodies). |
-| `har_get_by_id` | Fetch full entry (headers + body) by Reqable ID from a HAR file. |
-| `har_generate_curl` | Generate a cURL command for an entry by ID. |
-| `har_decode_body` | Decode a body as schema-less protobuf (auto base64/gzip/gRPC). Optional `path` to focus a sub-field (e.g. `1.11`). |
-| `har_diff` | Field-level diff of two decoded bodies (great for "working request vs. my request"). |
-| `har_search` | Keyword search over url/host/headers (FTS) and optionally text bodies. |
+| Tool | Arguments | Result |
+|---|---|---|
+| `har_open` | `path` | A handle. Indexing runs in the background. |
+| `har_status` | `handle` | `creating`, `ready`, or `error` with the reason. Also the entry count, the file size and counts of incomplete entries. |
+| `har_close` | `handle` | Releases the handle. If no handles remain for the file, the server frees the memory. |
+| `har_summary` | `handle`, `hostLimit` | Entry count, time span, top hosts, methods, status classes and body kinds |
+| `har_endpoints` | `handle`, `host`, `method`, `limit`, `offset` | Endpoints grouped by method, host and path template, with counts and status codes |
+| `har_filter` | `handle`, `host`, `method`, `mime`, `status`, `kind`, `keyword`, `limit`, `offset` | Compact rows with entry IDs, no bodies |
+| `har_search` | `handle`, `query`, `scope`, `limit` | Compact rows with entry IDs. The scope `meta` searches URLs, hosts and headers. The scope `body` searches text and JSON bodies. |
+| `har_get` | `handle`, `id`, `part`, `full`, `reveal` | Headers and body of one entry |
+| `har_body_shape` | `handle`, `id`, `target`, `maxDepth`, `maxKeys` | Key names and value types of a JSON body, not the values |
+| `har_decode_body` | `handle`, `id`, `target`, `path`, `maxDepth`, `full` | Decoded protobuf fields. The argument `path` selects a sub-field, for example `1.11`. |
+| `har_generate_curl` | `handle`, `id`, `reveal` | A cURL command for one entry |
 
-### Typical workflow
+## Handles
 
-1. `har_index { target: "/path/to/captures" }` → start loading.
-2. `har_files { dir: "/path/to/captures" }` → poll until every file is `ready`.
-3. `har_filter { keyword: "acquire" }` → get IDs of interest.
-4. `har_decode_body { id: 254, target: "request" }` → inspect the protobuf.
-5. `har_diff { idA: 3, idB: 947, target: "request" }` → see exactly which fields differ.
-6. `har_generate_curl { id: 3 }` → reproduce a request.
+A handle is a random identifier that `har_open` returns. All tools except `har_open` take a handle, not a path.
+
+Each call to `har_open` returns a new handle. If the file is already loaded, the new handle uses the same index, and the server does not parse the file again. Two different paths to the same file also share one index.
+
+The index lives in the memory of the server process. If the process restarts, all handles become unknown. The tools then tell the agent to call `har_open` again.
+
+## Entry IDs
+
+An entry ID is the position of the entry after a sort by `startedDateTime`. The first ID is 0. The sort uses the time to the microsecond. Two entries with the same time keep their order in the file. Entries without a valid time come last.
+
+The HAR specification prefers files that are already sorted by `startedDateTime`. For most files, the entry ID is therefore the same as the position in `log.entries`.
+
+The server does not read custom fields such as `_id`. Each capture tool writes its own custom fields, and the specification says that a parser must ignore custom fields from other tools.
+
+## Supported HAR files
+
+`har_open` refuses a path at once in these cases:
+
+- The path does not exist.
+- The path is not a regular file. Folders, devices and pipes are refused.
+- The file does not start with a `log` object.
+
+During indexing, the status becomes `error` in these cases:
+
+- `log.version` is not `"1.2"`.
+- `log.creator` is not an object with the strings `name` and `version`.
+- `log.entries` is missing or is not an array.
+- The file is not valid JSON.
+
+The server indexes entries that have no method, URL or status, and `har_status` shows how many there are.
+
+`request.postData.encoding` is not part of the HAR 1.2 specification, but some tools write it for binary request bodies. If the value is `"base64"`, the server decodes the request body from base64. Otherwise the server reads it as text.
+
+## Secret headers
+
+By default, `har_get` and `har_generate_curl` mask the values of these headers: `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-API-Key` and `X-Auth-Token`. A masked value shows the first 6 characters and the length, for example `Bearer… (812 chars)`. A value of 12 characters or fewer shows only the length.
+
+To see the real values, set the argument `reveal` to `true`. A masked cURL command does not run, so `har_generate_curl` then adds a note.
+
+`har_search` with the scope `meta` searches the full header values, but it returns only entry IDs.
+
+## Configuration
+
+| Variable or flag | Description | Default |
+|---|---|---|
+| `HAR_PREVIEW_BYTES` or `--preview-bytes` | Size of a body preview in bytes | `8192` |
+| `HAR_DECODE_MAX_DEPTH` | Maximum nesting depth for protobuf decoding | `12` |
+| `HAR_FILTER_LIMIT` | Default number of rows for `har_filter` and `har_search` | `100` |
+| `HAR_REDACT_HEADERS` | Comma-separated names of the headers to mask. If the variable is not set, the server uses the default list. If it is empty, the server masks nothing. | See [Secret headers](#secret-headers) |
 
 ## How it works
 
-**Storage.** Each HAR has its own companion SQLite database. The HAR is streamed (`stream-json`) into that database during background creation:
+The server reads the HAR file as a stream with `stream-json`. It writes each entry into an in-memory SQLite database with these tables:
 
-- `meta` — the status and source-file metadata for this HAR.
-- `entries` — slim, indexed metadata (method/host/path/status/kind/sizes). Filters scan only this table.
-- `bodies` — headers + full body BLOBs, fetched only by ID. Never scanned during listing.
-- `entries_fts` — FTS5 over url/host/path/headers for `har_search` (falls back to LIKE if unavailable).
+- `entries`: indexed metadata for each entry, such as method, host, path, status, body kind and sizes. Filters read only this table.
+- `bodies`: headers and full bodies. The server reads a body only by entry.
+- `entries_fts`: a full-text index of URLs, hosts, paths and headers for `har_search`.
 
-**Body classification.** `content.encoding == "base64"` marks binary bodies. Because `mimeType` is often missing or wrong, bodies are re-classified by magic bytes: gzip (`1f 8b`), gRPC frame (`00` + matching BE length), protobuf (low tag byte), image, text, binary.
+The server classifies each body by its first bytes, because `mimeType` is often missing or wrong. The kinds are gzip, gRPC, protobuf, image, JSON, text and binary.
 
-**Protobuf decoding.** A schema-less wire-format decoder walks varint / fixed32 / fixed64 / length-delimited fields. A length-delimited value is rendered as a **string** when it is valid UTF-8 with no hard control characters; otherwise it is recursively tested as a **nested message** (strict full-buffer parse); otherwise as **hex bytes**. This cleanly separates text from sub-messages without a schema. gRPC bodies have their 5-byte frame header stripped (multi-frame supported); gzip is decompressed defensively. Depth, field-count and string-length limits keep output bounded.
+The protobuf decoder reads the wire format without a schema. If a length-delimited value is valid UTF-8, the decoder shows it as a string. Otherwise it tries to decode the value as a nested message, and then shows it as hexadecimal bytes. For gRPC bodies, the decoder removes the 5-byte frame header. Limits on depth, field count and string length keep the output small.
 
-**IDs.** `id` is Reqable's `_id` (human-friendly); `uid` is `_uid` (globally unique). If an `id` appears in multiple files (e.g. a capture exported twice), pass `file` (a path or name) to disambiguate; results carry a `_note`.
+HAR files do not change after the capture tool writes them. The server therefore computes the endpoint list once for each file.
+
+## Limits
+
+The index uses about two times the size of the HAR file in memory. These are measurements on generated files, on Linux arm64 with Bun 1.4.5:
+
+| HAR size | Entries | Index time | Memory |
+|---|---|---|---|
+| 198 MB | 60,000 | 3.5 s | 462 MB |
+| 825 MB | 250,000 | 14.4 s | 1,640 MB |
+
+Bun runs JavaScript on one thread. At the end of indexing, the server sorts the entries in one step, and during that step it does not answer other requests. This step took 595 ms for 250,000 entries.
 
 ## Development
 
+Use these commands in the root of the repository:
+
 ```bash
 bun install
-bun run typecheck          # tsc --noEmit
-bun run test:ci            # synthetic-fixture test: path indexing, prune, forget, decode (CI-safe)
-bun run smoke              # store + decoder smoke test (set HAR_DIR to real HARs)
-bun run smoke:mcp          # end-to-end MCP protocol test
-bun run build:js           # bundle to dist/index.js
-bun run build              # standalone binary
+bun run typecheck     # tsc --noEmit
+bun run test:ci       # store, guards, IDs, masking and analysis tests on the bundled fixtures
+bun run smoke:mcp     # end-to-end test of all tools over stdio
+bun run build:js      # bundle to dist/index.js
+bun run build         # standalone binary
 ```
 
-CI (`.github/workflows/build.yml`) runs typecheck + `test:ci`, bundles `dist/index.js`, uploads it as an artifact, and attaches it to a release on `v*` tags.
+The CI workflow (`.github/workflows/build.yml`) runs `typecheck`, `test:ci` and `smoke:mcp`, builds `dist/index.js`, and attaches it to a release on `v*` tags.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).

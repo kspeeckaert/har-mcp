@@ -84,7 +84,7 @@ const revealArg = z
   );
 
 const server = new McpServer(
-  { name: "har-mcp", version: "0.7.20261212" },
+  { name: "har-mcp", version: "0.8.20261212" },
   {
     capabilities: { tools: {} },
     instructions:
