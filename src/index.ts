@@ -1,12 +1,17 @@
 #!/usr/bin/env bun
 import fs from "node:fs";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
+import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { loadConfig } from "./config";
 import { diffFields, renderDiff } from "./diff";
 import { classifyKind, toCurl } from "./har";
-import { decodeBodyForDisplay, decodeMessage, renderFields, selectPath } from "./protobuf";
+import {
+  decodeBodyForDisplay,
+  decodeMessage,
+  renderFields,
+  selectPath,
+} from "./protobuf";
 import { IndexingError, Store } from "./store";
 import type { DecodedField } from "./types";
 
@@ -74,7 +79,7 @@ function parseHeaders(s: string | null): Array<{ name: string; value: string }> 
 }
 
 const server = new McpServer(
-  { name: "har-mcp", version: "0.3.20261212" },
+  { name: "har-mcp", version: "0.4.20261212" },
   {
     capabilities: { tools: {} },
     instructions:
@@ -86,13 +91,14 @@ const server = new McpServer(
   }
 );
 
-server.tool(
+server.registerTool(
   "har_files",
-  "List HAR files and their companion .har.db index status in a directory.",
   {
-    dir: z
-      .string()
-      .describe("Directory to scan *.har files from (e.g. '.' or path)."),
+    description:
+      "List HAR files and their companion .har.db index status in a directory.",
+    inputSchema: z.object({
+      dir: z.string().describe("Directory to scan *.har files from (e.g. '.' or path)."),
+    }),
   },
   async ({ dir }) => {
     try {
@@ -116,14 +122,17 @@ server.tool(
   }
 );
 
-server.tool(
+server.registerTool(
   "har_index",
-  "Start background creation of the companion .har.db index for a single .har file or all *.har in a directory. Poll har_files until ready; other operations return creating while it runs.",
   {
-    target: z
-      .string()
-      .describe("A .har file path or a directory containing *.har files."),
-    force: z.boolean().optional().describe("Force re-index even if up to date."),
+    description:
+      "Start background creation of the companion .har.db index for a single .har file or all *.har in a directory. Poll har_files until ready; other operations return creating while it runs.",
+    inputSchema: z.object({
+      target: z
+        .string()
+        .describe("A .har file path or a directory containing *.har files."),
+      force: z.boolean().optional().describe("Force re-index even if up to date."),
+    }),
   },
   async ({ target, force }) => {
     try {
@@ -140,11 +149,14 @@ server.tool(
   }
 );
 
-server.tool(
+server.registerTool(
   "har_forget",
-  "Delete the companion .har.db file for a .har file. The HAR file itself is never touched.",
   {
-    file: z.string().describe(".har file path to remove the database for."),
+    description:
+      "Delete the companion .har.db file for a .har file. The HAR file itself is never touched.",
+    inputSchema: z.object({
+      file: z.string().describe(".har file path to remove the database for."),
+    }),
   },
   async ({ file }) => {
     try {
@@ -156,21 +168,24 @@ server.tool(
   }
 );
 
-server.tool(
+server.registerTool(
   "har_filter",
-  "Filter entries in a HAR file and return matching IDs (compact rows, no bodies). Fast even on huge HARs.",
   {
-    file: z.string().describe("The .har file path to query."),
-    host: z.string().optional(),
-    method: z.string().optional(),
-    mime: z.string().optional(),
-    status: z.number().optional(),
-    kind: z
-      .enum(["empty", "text", "json", "protobuf", "grpc", "gzip", "image", "binary"])
-      .optional(),
-    keyword: z.string().optional().describe("Substring match on url/host/path."),
-    limit: z.number().optional(),
-    offset: z.number().optional(),
+    description:
+      "Filter entries in a HAR file and return matching IDs (compact rows, no bodies). Fast even on huge HARs.",
+    inputSchema: z.object({
+      file: z.string().describe("The .har file path to query."),
+      host: z.string().optional(),
+      method: z.string().optional(),
+      mime: z.string().optional(),
+      status: z.number().optional(),
+      kind: z
+        .enum(["empty", "text", "json", "protobuf", "grpc", "gzip", "image", "binary"])
+        .optional(),
+      keyword: z.string().optional().describe("Substring match on url/host/path."),
+      limit: z.number().optional(),
+      offset: z.number().optional(),
+    }),
   },
   async (args) => {
     try {
@@ -182,14 +197,20 @@ server.tool(
   }
 );
 
-server.tool(
+server.registerTool(
   "har_get_by_id",
-  "Fetch a full entry (headers + body) from a HAR file by its entry ID. Binary bodies are base64; large bodies are previewed unless full:true.",
   {
-    file: z.string().describe("The .har file path."),
-    id: z.number().describe("Entry ID from har_filter or har_search."),
-    part: z.enum(["all", "request", "response", "headers"]).optional(),
-    full: z.boolean().optional().describe("Return full body without preview truncation."),
+    description:
+      "Fetch a full entry (headers + body) from a HAR file by its entry ID. Binary bodies are base64; large bodies are previewed unless full:true.",
+    inputSchema: z.object({
+      file: z.string().describe("The .har file path."),
+      id: z.number().describe("Entry ID from har_filter or har_search."),
+      part: z.enum(["all", "request", "response", "headers"]).optional(),
+      full: z
+        .boolean()
+        .optional()
+        .describe("Return full body without preview truncation."),
+    }),
   },
   async ({ file, id, part, full }) => {
     try {
@@ -236,12 +257,14 @@ server.tool(
   }
 );
 
-server.tool(
+server.registerTool(
   "har_generate_curl",
-  "Generate a cURL command for an entry in a HAR file by its entry ID.",
   {
-    file: z.string().describe("The .har file path."),
-    id: z.number().describe("Entry ID from har_filter or har_search."),
+    description: "Generate a cURL command for an entry in a HAR file by its entry ID.",
+    inputSchema: z.object({
+      file: z.string().describe("The .har file path."),
+      id: z.number().describe("Entry ID from har_filter or har_search."),
+    }),
   },
   async ({ file, id }) => {
     try {
@@ -261,16 +284,25 @@ server.tool(
   }
 );
 
-server.tool(
+server.registerTool(
   "har_decode_body",
-  "Decode an entry body as schema-less protobuf (auto base64/gzip/gRPC). Returns a field tree (text + optional structured). Use path to focus a sub-field, e.g. '1.11'.",
   {
-    file: z.string().describe("The .har file path."),
-    id: z.number().describe("Entry ID from har_filter or har_search."),
-    target: z.enum(["request", "response"]).optional(),
-    path: z.string().optional().describe("Dotted field-number path to focus, e.g. '1.11'."),
-    maxDepth: z.number().optional(),
-    full: z.boolean().optional().describe("Include the structured field tree in output."),
+    description:
+      "Decode an entry body as schema-less protobuf (auto base64/gzip/gRPC). Returns a field tree (text + optional structured). Use path to focus a sub-field, e.g. '1.11'.",
+    inputSchema: z.object({
+      file: z.string().describe("The .har file path."),
+      id: z.number().describe("Entry ID from har_filter or har_search."),
+      target: z.enum(["request", "response"]).optional(),
+      path: z
+        .string()
+        .optional()
+        .describe("Dotted field-number path to focus, e.g. '1.11'."),
+      maxDepth: z.number().optional(),
+      full: z
+        .boolean()
+        .optional()
+        .describe("Include the structured field tree in output."),
+    }),
   },
   async ({ file, id, target, path, maxDepth, full }) => {
     try {
@@ -281,7 +313,7 @@ server.tool(
       const mime = isReq ? entry.req_mime : entry.resp_mime;
       const kind = isReq
         ? classifyKind(mime ?? undefined, buf ?? new Uint8Array(0))
-        : entry.resp_kind ?? classifyKind(mime ?? undefined, buf ?? new Uint8Array(0));
+        : (entry.resp_kind ?? classifyKind(mime ?? undefined, buf ?? new Uint8Array(0)));
 
       const decoded = decodeBodyForDisplay(buf ?? new Uint8Array(0), kind, {
         maxDepth: maxDepth ?? config.decodeMaxDepth,
@@ -326,15 +358,18 @@ server.tool(
   }
 );
 
-server.tool(
+server.registerTool(
   "har_diff",
-  "Field-level diff of two decoded protobuf bodies (by entry IDs). Useful for comparing a successful UI request vs a constructed one.",
   {
-    file: z.string().describe("The .har file path."),
-    idA: z.number(),
-    idB: z.number(),
-    target: z.enum(["request", "response"]).optional(),
-    maxDepth: z.number().optional(),
+    description:
+      "Field-level diff of two decoded protobuf bodies (by entry IDs). Useful for comparing a successful UI request vs a constructed one.",
+    inputSchema: z.object({
+      file: z.string().describe("The .har file path."),
+      idA: z.number(),
+      idB: z.number(),
+      target: z.enum(["request", "response"]).optional(),
+      maxDepth: z.number().optional(),
+    }),
   },
   async ({ file, idA, idB, target, maxDepth }) => {
     try {
@@ -345,7 +380,7 @@ server.tool(
         const buf = isReq ? body.req_body : body.resp_body;
         const kind = isReq
           ? classifyKind(entry.req_mime ?? undefined, buf ?? new Uint8Array(0))
-          : entry.resp_kind ?? "protobuf";
+          : (entry.resp_kind ?? "protobuf");
         const d = decodeBodyForDisplay(buf ?? new Uint8Array(0), kind, {
           maxDepth: maxDepth ?? config.decodeMaxDepth,
         });
@@ -375,14 +410,17 @@ server.tool(
   }
 );
 
-server.tool(
+server.registerTool(
   "har_search",
-  "Keyword search across url/host/headers (meta, FTS) and optionally decoded text bodies in a HAR file. Returns matching IDs.",
   {
-    file: z.string().describe("The .har file path to search."),
-    query: z.string(),
-    scope: z.enum(["meta", "body", "all"]).optional(),
-    limit: z.number().optional(),
+    description:
+      "Keyword search across url/host/headers (meta, FTS) and optionally decoded text bodies in a HAR file. Returns matching IDs.",
+    inputSchema: z.object({
+      file: z.string().describe("The .har file path to search."),
+      query: z.string(),
+      scope: z.enum(["meta", "body", "all"]).optional(),
+      limit: z.number().optional(),
+    }),
   },
   async ({ file, query, scope, limit }) => {
     try {
