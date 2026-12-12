@@ -2,6 +2,7 @@
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import { jsonShape } from "./analysis";
 import { loadConfig } from "./config";
 import { classifyKind, toCurl } from "./har";
 import { decodeBodyForDisplay, renderFields, selectPath } from "./protobuf";
@@ -83,14 +84,15 @@ const revealArg = z
   );
 
 const server = new McpServer(
-  { name: "har-mcp", version: "0.6.20261212" },
+  { name: "har-mcp", version: "0.7.20261212" },
   {
     capabilities: { tools: {} },
     instructions:
       "Analyze HAR 1.2 files with schema-less protobuf/gRPC decoding. " +
       "Call har_open with the path of a .har file. It returns a handle and indexes the file in memory, in the background. " +
       "Call har_status with the handle until the status is ready. " +
-      "Then use har_filter or har_search to find entry IDs, and har_get, har_decode_body or har_generate_curl to read an entry. " +
+      "Start with har_summary and har_endpoints for an overview. " +
+      "Then use har_filter or har_search to find entry IDs, and har_get, har_body_shape, har_decode_body or har_generate_curl to read an entry. " +
       "Entry IDs start at 0 and follow the order of startedDateTime. " +
       "Call har_close when you no longer need the file. " +
       "If a tool reports an unknown handle, the server restarted: call har_open again.",
@@ -193,6 +195,99 @@ server.registerTool(
     try {
       const rows = store.search(handle, query, scope ?? "meta", limit ?? config.filterLimit);
       return json({ count: rows.length, entries: rows });
+    } catch (e) {
+      return errorJson(e);
+    }
+  }
+);
+
+server.registerTool(
+  "har_summary",
+  {
+    description:
+      "Overview of an opened HAR file: entry count, time span, hosts with counts, methods, status classes and body kinds.",
+    inputSchema: z.object({
+      handle: handleArg,
+      hostLimit: z.number().optional().describe("Maximum number of hosts to list. Default 25."),
+    }),
+  },
+  async ({ handle, hostLimit }) => {
+    try {
+      return json(store.ready(handle).summary(hostLimit ?? 25));
+    } catch (e) {
+      return errorJson(e);
+    }
+  }
+);
+
+server.registerTool(
+  "har_endpoints",
+  {
+    description:
+      "Unique endpoints: method, host and path template with counts and status codes. Path segments that are numbers, UUIDs or long hexadecimal strings become {id}; query strings are left out. Sorted by count. firstId is an entry ID for har_get.",
+    inputSchema: z.object({
+      handle: handleArg,
+      host: z.string().optional().describe("Substring match on the host."),
+      method: z.string().optional(),
+      limit: z.number().optional().describe("Default 100."),
+      offset: z.number().optional(),
+    }),
+  },
+  async ({ handle, host, method, limit, offset }) => {
+    try {
+      let all = store.ready(handle).endpoints();
+      if (host) all = all.filter((e) => e.host.includes(host));
+      if (method) all = all.filter((e) => e.method === method.toUpperCase());
+      const start = offset ?? 0;
+      const rows = all.slice(start, start + (limit ?? 100));
+      return json({ total: all.length, count: rows.length, offset: start, endpoints: rows });
+    } catch (e) {
+      return errorJson(e);
+    }
+  }
+);
+
+server.registerTool(
+  "har_body_shape",
+  {
+    description:
+      "Structure of one JSON body: key names and value types, not values. Arrays show their length and the shape of the first item.",
+    inputSchema: z.object({
+      handle: handleArg,
+      id: idArg,
+      target: z.enum(["request", "response"]).optional().describe("Default response."),
+      maxDepth: z.number().optional().describe("Default 4."),
+      maxKeys: z.number().optional().describe("Keys shown for each object. Default 20."),
+    }),
+  },
+  async ({ handle, id, target, maxDepth, maxKeys }) => {
+    try {
+      const db = store.ready(handle);
+      const entry = db.getEntry(id);
+      const body = db.getBody(entry.rowid);
+      const isReq = target === "request";
+      const buf = isReq ? body.req_body : body.resp_body;
+      if (!buf || buf.length === 0) {
+        return json({ error: `The ${isReq ? "request" : "response"} body is empty.` }, true);
+      }
+      let value: unknown;
+      try {
+        value = JSON.parse(Buffer.from(buf).toString("utf8"));
+      } catch {
+        const kind = isReq ? classifyKind(entry.req_mime ?? undefined, buf) : entry.resp_kind;
+        return json(
+          {
+            error: `The body is not JSON (kind: ${kind}). Use har_decode_body for protobuf or har_get for text.`,
+          },
+          true
+        );
+      }
+      return json({
+        id: entry.id,
+        target: isReq ? "request" : "response",
+        sizeBytes: buf.length,
+        shape: jsonShape(value, { maxDepth: maxDepth ?? 4, maxKeys: maxKeys ?? 20 }),
+      });
     } catch (e) {
       return errorJson(e);
     }

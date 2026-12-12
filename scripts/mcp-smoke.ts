@@ -38,14 +38,17 @@ async function call(name: string, args: Record<string, unknown>): Promise<any> {
 }
 
 const expected = [
+  "har_body_shape",
   "har_close",
   "har_decode_body",
+  "har_endpoints",
   "har_filter",
   "har_generate_curl",
   "har_get",
   "har_open",
   "har_search",
   "har_status",
+  "har_summary",
 ];
 const names = (await client.listTools()).tools.map((t) => t.name).sort();
 check("tools registered", names.join(",") === expected.join(","), names.join(","));
@@ -60,6 +63,18 @@ for (let i = 0; i < 200 && status === "creating"; i++) {
   if (status === "creating") await new Promise((r) => setTimeout(r, 10));
 }
 check("har_status reaches ready", status === "ready");
+
+const summary = await call("har_summary", { handle });
+check("har_summary", summary.data.entryCount === 2 && summary.data.hostCount === 1);
+
+const endpoints = await call("har_endpoints", { handle });
+check("har_endpoints", endpoints.data.total === 2 && endpoints.data.endpoints[0].host === "api.example.com");
+
+const shape = await call("har_body_shape", { handle, id: 0 });
+check("har_body_shape", shape.data.shape?.hello === "string", JSON.stringify(shape.data));
+
+const notJson = await call("har_body_shape", { handle, id: 1 });
+check("har_body_shape refuses a protobuf body", notJson.isError === true && /not JSON/.test(notJson.data.error));
 
 const filtered = await call("har_filter", { handle });
 check("har_filter returns entries", filtered.data.count === 2);

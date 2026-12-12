@@ -5,6 +5,7 @@ import { pipeline } from "node:stream";
 import { parserStream } from "stream-json";
 import { pick } from "stream-json/filters/pick.js";
 import { streamValues } from "stream-json/streamers/stream-values.js";
+import { groupEndpoints, type Endpoint, type EndpointRow } from "./analysis";
 import type { Config } from "./config";
 import { normalizeEntry } from "./har";
 import type { BodyRecord, EntryRow, EntrySummary } from "./types";
@@ -62,6 +63,18 @@ export interface FilterParams {
 }
 
 export type LoadStatus = "creating" | "ready" | "error";
+
+export interface Summary {
+  entryCount: number;
+  firstStarted: string | null;
+  lastStarted: string | null;
+  spanMs: number | null;
+  hostCount: number;
+  hosts: Array<{ host: string | null; count: number }>;
+  methods: Record<string, number>;
+  statusClasses: Record<string, number>;
+  bodyKinds: Record<string, number>;
+}
 
 export interface HarStatus {
   handle: string;
@@ -138,6 +151,8 @@ export class HarDb {
   indexMs: number | null = null;
   private fts = false;
   private closed = false;
+  /** HAR files do not change, so the endpoint list is computed once. */
+  private endpointCache: Endpoint[] | null = null;
 
   constructor(realPath: string, sizeBytes: number) {
     this.realPath = realPath;
@@ -387,6 +402,67 @@ export class HarDb {
       req_body_enc: row.req_body_enc,
       resp_body_enc: row.resp_body_enc,
     };
+  }
+
+  summary(hostLimit: number): Summary {
+    const span = this.db
+      .query(`SELECT COUNT(*) AS n, MIN(started_us) AS first, MAX(started_us) AS last FROM entries`)
+      .get() as { n: number; first: number | null; last: number | null };
+    const toIso = (us: number | null) =>
+      us === null ? null : new Date(Math.floor(us / 1000)).toISOString();
+    const counts = (sql: string): Record<string, number> => {
+      const out: Record<string, number> = {};
+      for (const r of this.db.query(sql).all() as Array<{ k: string | null; n: number }>) {
+        out[r.k ?? "none"] = r.n;
+      }
+      return out;
+    };
+    const hostCount = (
+      this.db.query(`SELECT COUNT(DISTINCT host) AS n FROM entries`).get() as { n: number }
+    ).n;
+    const hosts = this.db
+      .query(
+        `SELECT host, COUNT(*) AS count FROM entries GROUP BY host ORDER BY count DESC, host LIMIT ?`
+      )
+      .all(hostLimit) as Array<{ host: string | null; count: number }>;
+    return {
+      entryCount: span.n,
+      firstStarted: toIso(span.first),
+      lastStarted: toIso(span.last),
+      spanMs:
+        span.first === null || span.last === null
+          ? null
+          : Math.round((span.last - span.first) / 1000),
+      hostCount,
+      hosts,
+      methods: counts(`SELECT method AS k, COUNT(*) AS n FROM entries GROUP BY method ORDER BY n DESC`),
+      statusClasses: counts(`
+        SELECT CASE
+          WHEN status IS NULL THEN 'none'
+          WHEN status = 0 THEN '0'
+          WHEN status BETWEEN 100 AND 199 THEN '1xx'
+          WHEN status BETWEEN 200 AND 299 THEN '2xx'
+          WHEN status BETWEEN 300 AND 399 THEN '3xx'
+          WHEN status BETWEEN 400 AND 499 THEN '4xx'
+          WHEN status BETWEEN 500 AND 599 THEN '5xx'
+          ELSE 'other' END AS k,
+          COUNT(*) AS n
+        FROM entries GROUP BY k ORDER BY k`),
+      bodyKinds: counts(
+        `SELECT resp_kind AS k, COUNT(*) AS n FROM entries GROUP BY resp_kind ORDER BY n DESC`
+      ),
+    };
+  }
+
+  /** All endpoints: method, host and path template, with counts. */
+  endpoints(): Endpoint[] {
+    if (!this.endpointCache) {
+      const rows = this.db
+        .query(`SELECT id, method, host, path, status FROM entries ORDER BY id`)
+        .all() as EndpointRow[];
+      this.endpointCache = groupEndpoints(rows);
+    }
+    return this.endpointCache;
   }
 
   search(query: string, scope: "meta" | "body" | "all", limit: number): EntrySummary[] {

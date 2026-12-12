@@ -3,6 +3,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isIdSegment, jsonShape, templatePath } from "../src/analysis";
 import { loadConfig } from "../src/config";
 import { parseStartedUs, toCurl } from "../src/har";
 import { decodeBodyForDisplay } from "../src/protobuf";
@@ -212,7 +213,56 @@ await waitDone(hb2.handle);
 store.close(hb);
 store.close(hb2.handle);
 
-// 9. Incomplete entries are indexed and counted
+// 9. Analysis: path templates, summary, endpoints, body shape
+check("number is an ID segment", isIdSegment("12345"));
+check("UUID is an ID segment", isIdSegment("3f2504e0-4f89-11d3-9a0c-0305e82c3301"));
+check("long hex is an ID segment", isIdSegment("507f1f77bcf86cd799439011"));
+check("word is not an ID segment", !isIdSegment("users") && !isIdSegment("v1") && !isIdSegment("abc123"));
+check(
+  "template replaces IDs and drops the query",
+  templatePath("/v1/users/42/items/3f2504e0-4f89-11d3-9a0c-0305e82c3301?x=1") ===
+    "/v1/users/{id}/items/{id}"
+);
+
+const apiEntries = [
+  entry("https://api.example.com/v1/users/1", "2026-01-01T00:00:01Z"),
+  entry("https://api.example.com/v1/users/2?full=1", "2026-01-01T00:00:02Z"),
+  entry("https://api.example.com/v1/users/507f1f77bcf86cd799439011", "2026-01-01T00:00:03Z"),
+  entry("https://cdn.example.com/app.js", "2026-01-01T00:00:04Z"),
+] as any[];
+apiEntries[1].response.status = 404;
+apiEntries[3].request.method = "GET";
+const body = { user: { id: 1, name: "a", tags: ["x", "y"], meta: null }, items: [{ a: 1 }, { a: 2 }], empty: [] };
+apiEntries[0].response.content = { size: 0, mimeType: "application/json", text: JSON.stringify(body) };
+const ha = store.open(writeTmp("api.har", { log: { version: "1.2", creator, entries: apiEntries } })).handle;
+await waitDone(ha);
+const adb = store.ready(ha);
+const sum = adb.summary(25);
+check("summary entry count and hosts", sum.entryCount === 4 && sum.hostCount === 2 && sum.hosts[0].host === "api.example.com" && sum.hosts[0].count === 3);
+check("summary time span", sum.firstStarted === "2026-01-01T00:00:01.000Z" && sum.spanMs === 3000);
+check("summary status classes", sum.statusClasses["2xx"] === 3 && sum.statusClasses["4xx"] === 1, JSON.stringify(sum.statusClasses));
+const eps = adb.endpoints();
+check(
+  "endpoints group IDs into one template",
+  eps.length === 2 && eps[0].path === "/v1/users/{id}" && eps[0].count === 3 && eps[0].firstId === 0,
+  JSON.stringify(eps.map((e) => [e.path, e.count]))
+);
+check("endpoints count status codes", eps[0].statuses["200"] === 2 && eps[0].statuses["404"] === 1);
+check("endpoints are cached", adb.endpoints() === eps);
+const shape = jsonShape(body, { maxDepth: 4, maxKeys: 20 }) as any;
+check(
+  "body shape shows types, not values",
+  shape.user.id === "number" && shape.user.name === "string" && shape.user.meta === "null" &&
+    shape.user.tags.array === 2 && shape.user.tags.item === "string" &&
+    shape.items.item.a === "number" && shape.empty.array === 0,
+  JSON.stringify(shape)
+);
+const limited = jsonShape({ a: 1, b: 2, c: { d: { e: 1 } } }, { maxDepth: 2, maxKeys: 2 }) as any;
+check("body shape limits keys", limited["…"] === "1 more keys" && limited.c === undefined, JSON.stringify(limited));
+check("body shape limits depth", (jsonShape({ c: { d: { e: 1 } } }, { maxDepth: 2, maxKeys: 20 }) as any).c.d === "object(1 keys)");
+store.close(ha);
+
+// 10. Incomplete entries are indexed and counted
 const incomplete = entry("https://x/incomplete") as any;
 delete incomplete.response.status;
 const hi = store.open(writeTmp("incomplete.har", { log: { version: "1.2", creator, entries: [entry("https://x/ok"), incomplete] } })).handle;
